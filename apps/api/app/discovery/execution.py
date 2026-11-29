@@ -10,8 +10,9 @@ from typing import Literal
 import httpx
 from sqlalchemy.orm import Session
 
+from app.discovery.kaggle import KaggleDiscoveryAdapter
 from app.discovery.ollama import OllamaExtractionClient
-from app.discovery.persistence import DiscoverySummary
+from app.discovery.persistence import DiscoverySummary, persist_candidates
 from app.discovery.pipeline import run_authorized_extraction_pipeline
 from app.discovery.registry import (
     RegistryError,
@@ -20,6 +21,9 @@ from app.discovery.registry import (
 )
 
 MAX_SOURCES_PER_EXECUTION = 5
+_HTML_ACCESS_METHODS = frozenset({"html", "structured_html"})
+_KAGGLE_ADAPTER = "app.discovery.kaggle"
+_KAGGLE_SOURCE_ID = "kaggle"
 
 ExecutionStatus = Literal["succeeded", "existing", "unauthorized", "not_found", "failed"]
 
@@ -84,6 +88,51 @@ def _resolve_authorized_source(
     return authorized, None
 
 
+def _run_authorized_source(
+    session: Session,
+    source: SourceRecord,
+    *,
+    ollama_client: OllamaExtractionClient,
+    registry_path: str | Path | None,
+    fetch_transport: httpx.BaseTransport | None,
+) -> DiscoverySummary:
+    """Run one allowlisted execution path using an already authorized source record.
+
+    The registry adapter string is deliberately not imported or invoked dynamically.  New
+    execution paths must be added here with an explicit source and access-method contract.
+    Persistence independently reauthorizes storage and review permissions.
+    """
+    method = source.access.get("method")
+    if method in _HTML_ACCESS_METHODS:
+        return run_authorized_extraction_pipeline(
+            session,
+            source.id,
+            source.homepage_url,
+            ollama_client=ollama_client,
+            registry_path=registry_path,
+            fetch_transport=fetch_transport,
+        )
+
+    if (
+        source.id == _KAGGLE_SOURCE_ID
+        and source.adapter == _KAGGLE_ADAPTER
+        and method == "official_client"
+    ):
+        # Construction occurs only after the executor's fetch authorization.  The adapter
+        # retains its own fail-closed guard for direct callers.
+        batch = KaggleDiscoveryAdapter(registry_path=registry_path).discover()
+        if batch.registry_source_id != source.id:
+            raise RegistryError("adapter output does not match the authorized source identity")
+        return persist_candidates(
+            session,
+            batch.candidates,
+            set(source.access["allowed_hosts"]),
+            registry_source_id=source.id,
+        )
+
+    raise RegistryError("source adapter configuration is not supported by controlled execution")
+
+
 def execute_selected_sources(
     session: Session,
     source_ids: Sequence[str],
@@ -111,10 +160,9 @@ def execute_selected_sources(
         assert source is not None
         try:
             with session.begin_nested():
-                summary = run_authorized_extraction_pipeline(
+                summary = _run_authorized_source(
                     session,
-                    source_id,
-                    source.homepage_url,
+                    source,
                     ollama_client=ollama_client,
                     registry_path=registry_path,
                     fetch_transport=fetch_transport,
@@ -125,7 +173,7 @@ def execute_selected_sources(
                     source_id,
                     "failed",
                     source.homepage_url,
-                    reason=f"execution failed ({type(exc).__name__}): {exc}",
+                    reason=f"execution failed ({type(exc).__name__})",
                 )
             )
             continue

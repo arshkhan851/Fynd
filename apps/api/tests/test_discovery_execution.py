@@ -8,15 +8,24 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
 
 from app.discovery import cli, execution
+from app.discovery.candidates import DiscoveryCandidate
 from app.discovery.kaggle import KaggleDiscoveryAdapter, KaggleDiscoveryError
 from app.discovery.persistence import DiscoverySummary
 from app.discovery.registry import RegistryError
 
 
-def _source(source_id):
+def _source(
+    source_id,
+    *,
+    method="html",
+    adapter="app.discovery.fixture",
+    allowed_hosts=None,
+):
     return SimpleNamespace(
         id=source_id,
         homepage_url=f"https://{source_id}.example.test/events",
+        adapter=adapter,
+        access={"method": method, "allowed_hosts": allowed_hosts or [f"{source_id}.example.test"]},
     )
 
 
@@ -143,9 +152,7 @@ def test_source_failure_rolls_back_its_savepoint_and_later_source_succeeds(monke
         ("first", "failed"),
         ("second", "succeeded"),
     ]
-    assert result.outcomes[0].reason == (
-        "execution failed (RuntimeError): simulated pipeline failure"
-    )
+    assert result.outcomes[0].reason == "execution failed (RuntimeError)"
     assert persisted == ["second"]
 
 
@@ -164,6 +171,126 @@ def test_persistence_failure_summary_is_not_reported_as_success(monkeypatch):
     assert result.outcomes[0].status == "failed"
     assert result.outcomes[0].persistence == DiscoverySummary(failed=1)
     assert result.outcomes[0].reason == "persistence reported a candidate failure"
+
+
+def test_kaggle_source_routes_to_official_client_and_shared_persistence(monkeypatch):
+    source = _source(
+        "kaggle",
+        method="official_client",
+        adapter="app.discovery.kaggle",
+        allowed_hosts=["kaggle.com"],
+    )
+    monkeypatch.setattr(execution, "authorize_source_execution", lambda *_args: source)
+    calls = []
+
+    class FakeAdapter:
+        def __init__(self, *, registry_path):
+            calls.append(("adapter", registry_path))
+
+        def discover(self):
+            calls.append(("discover",))
+            return SimpleNamespace(
+                registry_source_id="kaggle",
+                candidates=(
+                    DiscoveryCandidate(
+                        "Kaggle fixture competition",
+                        "https://www.kaggle.com/competitions/fixture",
+                        "Kaggle",
+                        external_id="fixture",
+                    ),
+                ),
+            )
+
+    monkeypatch.setattr(execution, "KaggleDiscoveryAdapter", FakeAdapter)
+    monkeypatch.setattr(
+        execution,
+        "run_authorized_extraction_pipeline",
+        lambda *_args, **_kwargs: pytest.fail("HTML pipeline ran for an official-client source"),
+    )
+
+    def persist(session, candidates, allowed_hosts, *, registry_source_id):
+        calls.append(("persist", session, candidates, allowed_hosts, registry_source_id))
+        return DiscoverySummary(discovered=1)
+
+    monkeypatch.setattr(execution, "persist_candidates", persist)
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    with Session(engine) as session, session.begin():
+        result = execution.execute_selected_sources(
+            session, ["kaggle"], ollama_client=object(), registry_path="fixture.toml"
+        )
+
+    assert result.outcomes[0].status == "succeeded"
+    assert calls[0:2] == [("adapter", "fixture.toml"), ("discover",)]
+    assert calls[2][0] == "persist"
+    assert calls[2][3:] == ({"kaggle.com"}, "kaggle")
+
+
+def test_official_client_adapter_identity_mismatch_fails_before_persistence(monkeypatch):
+    source = _source(
+        "kaggle",
+        method="official_client",
+        adapter="app.discovery.kaggle",
+        allowed_hosts=["kaggle.com"],
+    )
+    monkeypatch.setattr(execution, "authorize_source_execution", lambda *_args: source)
+    monkeypatch.setattr(
+        execution,
+        "KaggleDiscoveryAdapter",
+        lambda **_kwargs: SimpleNamespace(
+            discover=lambda: SimpleNamespace(registry_source_id="spoofed", candidates=())
+        ),
+    )
+    monkeypatch.setattr(
+        execution,
+        "persist_candidates",
+        lambda *_args, **_kwargs: pytest.fail("spoofed adapter result reached persistence"),
+    )
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    with Session(engine) as session, session.begin():
+        result = execution.execute_selected_sources(session, ["kaggle"], ollama_client=object())
+
+    assert result.outcomes[0].status == "failed"
+    assert result.outcomes[0].reason == "execution failed (RegistryError)"
+
+
+def test_unsupported_adapter_configuration_fails_closed_without_execution(monkeypatch):
+    source = _source("alpha", method="official_api", adapter="app.discovery.unreviewed")
+    monkeypatch.setattr(execution, "authorize_source_execution", lambda *_args: source)
+    monkeypatch.setattr(
+        execution,
+        "run_authorized_extraction_pipeline",
+        lambda *_args, **_kwargs: pytest.fail("unsupported source reached HTML pipeline"),
+    )
+    monkeypatch.setattr(
+        execution,
+        "KaggleDiscoveryAdapter",
+        lambda **_kwargs: pytest.fail("unsupported source constructed an adapter"),
+    )
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    with Session(engine) as session, session.begin():
+        result = execution.execute_selected_sources(session, ["alpha"], ollama_client=object())
+
+    assert result.outcomes[0] == execution.SourceExecutionOutcome(
+        "alpha", "failed", source.homepage_url, reason="execution failed (RegistryError)"
+    )
+
+
+def test_unauthorized_kaggle_never_constructs_adapter(monkeypatch):
+    monkeypatch.setattr(
+        execution,
+        "authorize_source_execution",
+        lambda *_args: (_ for _ in ()).throw(RegistryError("source kaggle fetch refused: denied")),
+    )
+    monkeypatch.setattr(
+        execution,
+        "KaggleDiscoveryAdapter",
+        lambda **_kwargs: pytest.fail("unauthorized source constructed an adapter"),
+    )
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    with Session(engine) as session, session.begin():
+        result = execution.execute_selected_sources(session, ["kaggle"], ollama_client=object())
+
+    assert result.outcomes[0].status == "unauthorized"
 
 
 def test_cli_refuses_before_adapter_or_request(monkeypatch):
