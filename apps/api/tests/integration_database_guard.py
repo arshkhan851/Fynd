@@ -8,8 +8,29 @@ from sqlalchemy import text
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import ArgumentError
 
-EXPECTED_DATABASE_TARGET = ("127.0.0.1", 56000, "fynd_test", "fynd_test_user")
+EXPECTED_DATABASE_HOST = "127.0.0.1"
+EXPECTED_DATABASE_NAME = "fynd_test"
+EXPECTED_DATABASE_USER = "fynd_test_user"
 EXPECTED_INTERNAL_SERVER_PORT = 5432
+
+
+def validate_test_host_port(value: object) -> int:
+    """Parse an explicitly selected canonical decimal TCP host port."""
+    if (
+        not isinstance(value, str)
+        or not 1 <= len(value) <= 5
+        or not value.isascii()
+        or not value.isdigit()
+    ):
+        raise RuntimeError(
+            "Integration tests require FYND_TEST_PG_HOST_PORT as a decimal port from 1 to 65535"
+        )
+    port = int(value)
+    if not 1 <= port <= 65535 or str(port) != value:
+        raise RuntimeError(
+            "Integration tests require FYND_TEST_PG_HOST_PORT as a decimal port from 1 to 65535"
+        )
+    return port
 
 
 def _normalize_actual_server_address(value: str | None) -> str | None:
@@ -29,14 +50,21 @@ def validate_database_target(
     database_url: str | None,
     engine_url: URL | None,
     expected_server_address: str | None,
+    expected_host_port: object,
 ) -> str:
     """Validate configured URLs and return a canonical expected server IP."""
+    host_port = validate_test_host_port(expected_host_port)
     if not database_url:
         raise RuntimeError("Integration tests require an explicit isolated DATABASE_URL")
     try:
         configured_url = make_url(database_url)
     except (ArgumentError, TypeError, ValueError):
         raise RuntimeError("Integration tests require a valid isolated DATABASE_URL") from None
+
+    if configured_url.query:
+        raise RuntimeError(
+            "Integration tests refuse DATABASE_URL query parameters; remove the query string"
+        )
 
     if configured_url.get_backend_name() != "postgresql":
         raise RuntimeError("Integration tests require the isolated PostgreSQL target")
@@ -46,10 +74,21 @@ def validate_database_target(
         configured_url.database,
         configured_url.username,
     )
-    if configured_target != EXPECTED_DATABASE_TARGET:
+    expected_target = (
+        EXPECTED_DATABASE_HOST,
+        host_port,
+        EXPECTED_DATABASE_NAME,
+        EXPECTED_DATABASE_USER,
+    )
+    if configured_target != expected_target:
         raise RuntimeError("Integration tests refuse a non-isolated database target")
 
     if engine_url is not None:
+        if engine_url.query:
+            raise RuntimeError(
+                "Integration tests refuse SQLAlchemy engine URL query parameters; "
+                "remove the query string"
+            )
         engine_target = (
             engine_url.host,
             engine_url.port,
@@ -58,7 +97,7 @@ def validate_database_target(
         )
         if (
             engine_url.get_backend_name() != "postgresql"
-            or engine_target != EXPECTED_DATABASE_TARGET
+            or engine_target != expected_target
         ):
             raise RuntimeError("Integration tests refuse a non-isolated SQLAlchemy engine target")
 
@@ -108,12 +147,17 @@ def guard_isolated_postgres_integration_tests() -> None:
     """Validate process configuration before importing and connecting the app engine."""
     database_url = os.environ.get("DATABASE_URL")
     expected_server_address = os.environ.get("FYND_TEST_PG_SERVER_ADDR")
+    expected_host_port = os.environ.get("FYND_TEST_PG_HOST_PORT")
 
     # Reject absent or wrong process configuration before app.database can use
     # its development defaults to construct the engine.
-    canonical_server_address = validate_database_target(database_url, None, expected_server_address)
+    canonical_server_address = validate_database_target(
+        database_url, None, expected_server_address, expected_host_port
+    )
 
     from app.database import engine
 
-    validate_database_target(database_url, engine.url, canonical_server_address)
+    validate_database_target(
+        database_url, engine.url, canonical_server_address, expected_host_port
+    )
     verify_live_database_identity(engine, canonical_server_address)

@@ -1,18 +1,19 @@
 """Guarded PostgreSQL integration tests for email delivery reservations."""
 
-import os
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from uuid import uuid4
 
 import pytest
+from integration_database_guard import guard_isolated_postgres_integration_tests
 from sqlalchemy import delete, func, inspect, select, text, tuple_
-from sqlalchemy.engine import URL, Engine, make_url
-from sqlalchemy.exc import ArgumentError
 from sqlalchemy.orm import Session, sessionmaker
 
-import app.models  # noqa: F401 - register ORM models and relationships
-from app.auth.email_delivery import (
+# Verify before importing application database/model modules or fixtures.
+guard_isolated_postgres_integration_tests()
+
+import app.models  # noqa: E402, F401 - register ORM models and relationships
+from app.auth.email_delivery import (  # noqa: E402
     EMAIL_DELIVERY_ACCEPTED_COOLDOWN,
     EMAIL_DELIVERY_RESERVATION_LEASE,
     EMAIL_DELIVERY_UNCERTAINTY_HOLD,
@@ -24,59 +25,12 @@ from app.auth.email_delivery import (
     release_email_delivery_reservation,
     transition_email_delivery_to_sending,
 )
-from app.auth.models import AuthEmailDeliveryState
-from app.auth.rate_limit import HMACKey, HMACKeyring
-from app.database import engine
+from app.auth.models import AuthEmailDeliveryState  # noqa: E402
+from app.auth.rate_limit import HMACKey, HMACKeyring  # noqa: E402
+from app.database import engine  # noqa: E402
 
 pytestmark = pytest.mark.integration
-_EXPECTED_TARGET = ("127.0.0.1", 56000, "fynd_test", "fynd_test_user")
 _TestSession = sessionmaker(bind=engine, class_=Session, expire_on_commit=False)
-
-
-def _assert_isolated_target(database_url: str | None, engine_url: URL) -> None:
-    if not database_url:
-        raise RuntimeError(
-            "Email delivery integration tests require isolated fynd_test DATABASE_URL"
-        )
-    try:
-        configured = make_url(database_url)
-    except (ArgumentError, TypeError, ValueError):
-        raise RuntimeError(
-            "Email delivery integration tests require a valid isolated DATABASE_URL"
-        ) from None
-    fields = ("host", "port", "database", "username")
-    if tuple(getattr(configured, field) for field in fields) != _EXPECTED_TARGET:
-        raise RuntimeError(
-            "Email delivery integration tests refuse a non-isolated database target"
-        )
-    if tuple(getattr(engine_url, field) for field in fields) != _EXPECTED_TARGET:
-        raise RuntimeError(
-            "Email delivery integration tests refuse a non-isolated engine target"
-        )
-
-
-def _assert_live_server_identity(connectable: Engine) -> None:
-    """Verify the server behind the configured loopback port before test setup."""
-    try:
-        with connectable.connect() as connection:
-            identity = connection.execute(
-                text(
-                    "SELECT current_database(), current_user, inet_server_port()"
-                )
-            ).one()
-    except Exception:
-        raise RuntimeError(
-            "Email delivery integration tests cannot verify PostgreSQL identity"
-        ) from None
-    if tuple(identity) != ("fynd_test", "fynd_test_user", 5432):
-        raise RuntimeError(
-            "Email delivery integration tests refuse an unexpected PostgreSQL identity"
-        )
-
-
-# Both guards run during module import, before fixtures or test code can write.
-_assert_isolated_target(os.environ.get("DATABASE_URL"), engine.url)
-_assert_live_server_identity(engine)
 
 
 @pytest.fixture(scope="module", autouse=True)

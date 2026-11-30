@@ -1,6 +1,7 @@
 from datetime import date, datetime
 
 import pytest
+from integration_database_guard import guard_isolated_postgres_integration_tests
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -20,6 +21,8 @@ from app.models import (
     SourcePublisher,
     Topic,
 )
+
+guard_isolated_postgres_integration_tests()
 
 pytestmark = pytest.mark.integration
 

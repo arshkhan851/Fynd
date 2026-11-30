@@ -6,9 +6,12 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from integration_database_guard import (
+    guard_isolated_postgres_integration_tests,
+    validate_database_target,
+)
 from sqlalchemy import func, select
 from sqlalchemy.engine import URL, make_url
-from sqlalchemy.exc import ArgumentError
 from sqlalchemy.orm import Session
 
 from app.auth.models import User, UserSession
@@ -20,49 +23,16 @@ from app.models import Competition, SavedCompetition
 pytestmark = pytest.mark.integration
 
 
-_EXPECTED_DATABASE_TARGET = ("127.0.0.1", 56000, "fynd_test", "fynd_test_user")
-
-
 def _assert_saved_opportunities_test_database(
     database_url: str | None, engine_url: URL | None = None
 ) -> None:
-    if not database_url:
-        raise RuntimeError(
-            "Saved Opportunities API tests require DATABASE_URL targeting "
-            "127.0.0.1:56000/fynd_test as fynd_test_user"
-        )
-    try:
-        configured_url = make_url(database_url)
-    except (ArgumentError, TypeError, ValueError):
-        raise RuntimeError(
-            "Saved Opportunities API tests require a valid DATABASE_URL targeting "
-            "127.0.0.1:56000/fynd_test as fynd_test_user"
-        ) from None
-
-    configured_target = (
-        configured_url.host,
-        configured_url.port,
-        configured_url.database,
-        configured_url.username,
+    validate_database_target(
+        database_url, engine_url, os.environ.get("FYND_TEST_PG_SERVER_ADDR"),
+        os.environ.get("FYND_TEST_PG_HOST_PORT"),
     )
-    engine_target = None
-    if engine_url is not None:
-        engine_target = (
-            engine_url.host,
-            engine_url.port,
-            engine_url.database,
-            engine_url.username,
-        )
-    if configured_target != _EXPECTED_DATABASE_TARGET or (
-        engine_target is not None and engine_target != _EXPECTED_DATABASE_TARGET
-    ):
-        raise RuntimeError(
-            "Saved Opportunities API tests refuse database target; expected "
-            "host=127.0.0.1 port=56000 database=fynd_test user=fynd_test_user"
-        )
 
 
-_assert_saved_opportunities_test_database(os.environ.get("DATABASE_URL"), engine.url)
+guard_isolated_postgres_integration_tests()
 
 
 @pytest.mark.parametrize(
@@ -77,23 +47,26 @@ _assert_saved_opportunities_test_database(os.environ.get("DATABASE_URL"), engine
         "postgresql://fynd:unused@127.0.0.1:56000/fynd_test",
     ],
 )
-def test_saved_opportunities_database_guard_rejects_unsafe_targets(database_url):
-    with pytest.raises(RuntimeError, match="Saved Opportunities API tests"):
+def test_saved_opportunities_database_guard_rejects_unsafe_targets(database_url, monkeypatch):
+    monkeypatch.setenv("FYND_TEST_PG_HOST_PORT", "56000")
+    with pytest.raises(RuntimeError, match="Integration tests"):
         _assert_saved_opportunities_test_database(database_url)
 
 
-def test_saved_opportunities_database_guard_accepts_isolated_target():
+def test_saved_opportunities_database_guard_accepts_isolated_target(monkeypatch):
+    monkeypatch.setenv("FYND_TEST_PG_HOST_PORT", "56000")
     _assert_saved_opportunities_test_database(
         "postgresql://fynd_test_user:unused@127.0.0.1:56000/fynd_test"
     )
 
 
-def test_saved_opportunities_database_guard_checks_engine_target():
+def test_saved_opportunities_database_guard_checks_engine_target(monkeypatch):
+    monkeypatch.setenv("FYND_TEST_PG_HOST_PORT", "56000")
     configured_target = "postgresql://fynd_test_user:unused@127.0.0.1:56000/fynd_test"
     wrong_engine_target = make_url(
         "postgresql://fynd_test_user:unused@127.0.0.1:5432/fynd_test"
     )
-    with pytest.raises(RuntimeError, match="refuse database target"):
+    with pytest.raises(RuntimeError, match="non-isolated SQLAlchemy engine target"):
         _assert_saved_opportunities_test_database(configured_target, wrong_engine_target)
 
 

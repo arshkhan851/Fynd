@@ -1,14 +1,12 @@
 """PostgreSQL-only tests for concurrent magic-link issuance."""
 
-import os
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from uuid import uuid4
 
 import pytest
+from integration_database_guard import guard_isolated_postgres_integration_tests
 from sqlalchemy import func, select
-from sqlalchemy.engine import URL, make_url
-from sqlalchemy.exc import ArgumentError
 from sqlalchemy.orm import Session, sessionmaker
 
 import app.models  # noqa: F401 - register all ORM relationships
@@ -22,24 +20,9 @@ from app.auth.service import (
 from app.database import engine
 
 pytestmark = pytest.mark.integration
-_EXPECTED_TARGET = ("127.0.0.1", 56000, "fynd_test", "fynd_test_user")
 
 
-def _assert_isolated_target(database_url: str | None, engine_url: URL) -> None:
-    if not database_url:
-        raise RuntimeError("Auth concurrency tests require DATABASE_URL for isolated fynd_test")
-    try:
-        configured = make_url(database_url)
-    except (ArgumentError, TypeError, ValueError):
-        raise RuntimeError("Auth concurrency tests require a valid isolated DATABASE_URL") from None
-    fields = ("host", "port", "database", "username")
-    if tuple(getattr(configured, field) for field in fields) != _EXPECTED_TARGET:
-        raise RuntimeError("Auth concurrency tests refuse a non-isolated database target")
-    if tuple(getattr(engine_url, field) for field in fields) != _EXPECTED_TARGET:
-        raise RuntimeError("Auth concurrency tests refuse a non-isolated SQLAlchemy engine target")
-
-
-_assert_isolated_target(os.environ.get("DATABASE_URL"), engine.url)
+guard_isolated_postgres_integration_tests()
 _TestSession = sessionmaker(bind=engine, class_=Session, expire_on_commit=False)
 
 

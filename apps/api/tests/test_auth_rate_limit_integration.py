@@ -2,7 +2,6 @@
 
 import base64
 import ipaddress
-import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from threading import Barrier, Lock
@@ -11,9 +10,8 @@ from uuid import uuid4
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from integration_database_guard import guard_isolated_postgres_integration_tests
 from sqlalchemy import DateTime, delete, func, insert, inspect, literal, select, text, tuple_
-from sqlalchemy.engine import URL, make_url
-from sqlalchemy.exc import ArgumentError
 from sqlalchemy.orm import Session, sessionmaker
 
 import app.models  # noqa: F401 - register all ORM relationships
@@ -35,7 +33,6 @@ from app.auth.router import router as auth_router
 from app.database import engine, get_db
 
 pytestmark = pytest.mark.integration
-_EXPECTED_TARGET = ("127.0.0.1", 56000, "fynd_test", "fynd_test_user")
 _TestSession = sessionmaker(bind=engine, class_=Session, expire_on_commit=False)
 _TEST_KEYRING = HMACKeyring(HMACKey("integration1", bytes(range(32))))
 
@@ -109,23 +106,7 @@ def _cleanup_integrated_request_data(
         db.commit()
 
 
-def _assert_isolated_target(database_url: str | None, engine_url: URL) -> None:
-    if not database_url:
-        raise RuntimeError("Rate-limit integration tests require isolated fynd_test DATABASE_URL")
-    try:
-        configured = make_url(database_url)
-    except (ArgumentError, TypeError, ValueError):
-        raise RuntimeError(
-            "Rate-limit integration tests require a valid isolated DATABASE_URL"
-        ) from None
-    fields = ("host", "port", "database", "username")
-    if tuple(getattr(configured, field) for field in fields) != _EXPECTED_TARGET:
-        raise RuntimeError("Rate-limit integration tests refuse a non-isolated database target")
-    if tuple(getattr(engine_url, field) for field in fields) != _EXPECTED_TARGET:
-        raise RuntimeError("Rate-limit integration tests refuse a non-isolated engine target")
-
-
-_assert_isolated_target(os.environ.get("DATABASE_URL"), engine.url)
+guard_isolated_postgres_integration_tests()
 
 
 @pytest.fixture(scope="module", autouse=True)

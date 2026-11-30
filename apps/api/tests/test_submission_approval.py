@@ -5,6 +5,7 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from integration_database_guard import guard_isolated_postgres_integration_tests
 from sqlalchemy import delete, event, func, select
 from sqlalchemy.orm import Session
 
@@ -42,27 +43,7 @@ from app.submissions.service import (
 pytestmark = pytest.mark.integration
 
 
-def _assert_approval_test_database(database_name: str | None) -> None:
-    if database_name != "fynd_test":
-        raise RuntimeError(
-            "submission approval integration tests require database name 'fynd_test'"
-        )
-
-
-@pytest.fixture(scope="module", autouse=True)
-def _guard_approval_test_database() -> None:
-    # engine.url is configuration metadata; inspecting it does not connect.
-    _assert_approval_test_database(engine.url.database)
-
-
-@pytest.mark.parametrize("database_name", [None, "", "fynd", "postgres", "fynd_test "])
-def test_approval_database_guard_rejects_unsafe_database_names(database_name):
-    with pytest.raises(RuntimeError, match="require database name 'fynd_test'"):
-        _assert_approval_test_database(database_name)
-
-
-def test_approval_database_guard_accepts_only_fynd_test():
-    assert _assert_approval_test_database("fynd_test") is None
+guard_isolated_postgres_integration_tests()
 
 
 @pytest.fixture
