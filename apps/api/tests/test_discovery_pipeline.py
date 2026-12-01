@@ -135,6 +135,38 @@ def test_authorization_denial_prevents_fetch_model_and_persistence(monkeypatch):
     assert [call[0] for call in calls] == ["authorize"]
 
 
+def test_scheduled_authorization_denial_prevents_fetch_model_and_persistence(monkeypatch):
+    calls = []
+
+    def deny(source_id, registry_path, *, trigger):
+        calls.append(("authorize", source_id, registry_path, trigger))
+        raise RegistryError("scheduled trigger is not authorized")
+
+    monkeypatch.setattr("app.discovery.orchestration.authorize_source_execution", deny)
+    fetch_transport = httpx.MockTransport(
+        lambda _request: pytest.fail("fetch occurred before scheduled authorization")
+    )
+    model = _client(
+        lambda _request: pytest.fail("model invocation occurred after authorization denial")
+    )
+    monkeypatch.setattr(
+        "app.discovery.pipeline.persist_extraction_candidate",
+        lambda *_args: pytest.fail("persistence occurred after authorization denial"),
+    )
+
+    with model, pytest.raises(RegistryError, match="scheduled trigger"):
+        run_authorized_extraction_pipeline(
+            object(),
+            SOURCE_ID,
+            SOURCE_URL,
+            ollama_client=model,
+            fetch_transport=fetch_transport,
+            trigger="scheduled",
+        )
+
+    assert calls == [("authorize", SOURCE_ID, None, "scheduled")]
+
+
 def test_fetch_failure_prevents_model_and_persistence(monkeypatch):
     calls = _authorize(monkeypatch)
 

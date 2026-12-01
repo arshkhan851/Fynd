@@ -68,10 +68,151 @@ def test_selected_source_execution_returns_structured_success(monkeypatch):
             DiscoverySummary(discovered=1, skipped=2, skipped_fields=("format",)),
         ),
     )
-    assert calls[0] == ("authorize", "alpha", "fixture.toml")
     assert calls[1][0:1] == ("pipeline",)
     assert calls[1][2:4] == ("alpha", sources["alpha"].homepage_url)
     assert calls[1][4]["registry_path"] == "fixture.toml"
+    assert calls[0] == ("authorize", "alpha", "fixture.toml")
+
+
+def test_scheduled_trigger_is_forwarded_to_authorization_and_pipeline(monkeypatch):
+    source = _source("alpha")
+    calls = []
+
+    def authorize(source_id, registry_path, *, trigger):
+        calls.append(("authorize", source_id, registry_path, trigger))
+        return source
+
+    def run(_session, source_id, _url, **kwargs):
+        calls.append(("pipeline", source_id, kwargs["trigger"]))
+        return DiscoverySummary(discovered=1)
+
+    monkeypatch.setattr(execution, "authorize_source_execution", authorize)
+    monkeypatch.setattr(execution, "run_authorized_extraction_pipeline", run)
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    with Session(engine) as session, session.begin():
+        result = execution.execute_selected_sources(
+            session, ["alpha"], ollama_client=object(), trigger="scheduled"
+        )
+
+    assert result.outcomes[0].status == "succeeded"
+    assert calls == [
+        ("authorize", "alpha", None, "scheduled"),
+        ("pipeline", "alpha", "scheduled"),
+    ]
+
+
+def test_scheduled_authorization_denial_precedes_pipeline(monkeypatch):
+    calls = []
+
+    def authorize(source_id, _registry_path, *, trigger):
+        calls.append(("authorize", source_id, trigger))
+        raise RegistryError("source alpha fetch refused: scheduled trigger not authorized")
+
+    monkeypatch.setattr(execution, "authorize_source_execution", authorize)
+    monkeypatch.setattr(
+        execution,
+        "run_authorized_extraction_pipeline",
+        lambda *_args, **_kwargs: pytest.fail("denied scheduled source reached pipeline"),
+    )
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    with Session(engine) as session, session.begin():
+        result = execution.execute_selected_sources(
+            session, ["alpha"], ollama_client=object(), trigger="scheduled"
+        )
+
+    assert calls == [("authorize", "alpha", "scheduled")]
+    assert result.outcomes[0].status == "unauthorized"
+
+
+def test_scheduled_denial_precedes_kaggle_adapter_construction(monkeypatch):
+    monkeypatch.setattr(
+        execution,
+        "authorize_source_execution",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            RegistryError("source kaggle fetch refused: scheduled grant denied")
+        ),
+    )
+    monkeypatch.setattr(
+        execution,
+        "KaggleDiscoveryAdapter",
+        lambda **_kwargs: pytest.fail("denied scheduled source constructed adapter"),
+    )
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    with Session(engine) as session, session.begin():
+        result = execution.execute_selected_sources(
+            session, ["kaggle"], ollama_client=object(), trigger="scheduled"
+        )
+
+    assert result.outcomes[0].status == "unauthorized"
+
+
+def test_scheduled_trigger_reaches_kaggle_adapter_reauthorization(monkeypatch):
+    source = _source(
+        "kaggle",
+        method="official_client",
+        adapter="app.discovery.kaggle",
+        allowed_hosts=["kaggle.com"],
+    )
+    events = []
+
+    def authorize_executor(source_id, _path, *, trigger):
+        events.append(("executor_authorization", source_id, trigger))
+        return source
+
+    def authorize_adapter(source_id, _path, *, trigger):
+        events.append(("adapter_authorization", source_id, trigger))
+        return source
+
+    class FakeApi:
+        def authenticate(self):
+            events.append(("authenticate",))
+
+        def competitions_list(self, **_kwargs):
+            events.append(("request",))
+            return SimpleNamespace(competitions=[], next_page_token=None)
+
+    monkeypatch.setattr(execution, "authorize_source_execution", authorize_executor)
+    monkeypatch.setattr(
+        "app.discovery.kaggle.authorize_source_execution", authorize_adapter
+    )
+    monkeypatch.setattr(
+        KaggleDiscoveryAdapter,
+        "_default_api",
+        staticmethod(lambda: (events.append(("client",)) or FakeApi())),
+    )
+    monkeypatch.setattr(
+        execution,
+        "persist_candidates",
+        lambda *_args, **_kwargs: (events.append(("persist",)) or DiscoverySummary()),
+    )
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    with Session(engine) as session, session.begin():
+        result = execution.execute_selected_sources(
+            session, ["kaggle"], ollama_client=object(), trigger="scheduled"
+        )
+
+    assert result.outcomes[0].status == "failed"
+    assert events == [
+        ("executor_authorization", "kaggle", "scheduled"),
+        ("adapter_authorization", "kaggle", "scheduled"),
+        ("client",),
+        ("authenticate",),
+        ("request",),
+        ("persist",),
+    ]
+
+
+def test_unsupported_execution_trigger_fails_before_authorization(monkeypatch):
+    monkeypatch.setattr(
+        execution,
+        "authorize_source_execution",
+        lambda *_args, **_kwargs: pytest.fail("authorization ran for unsupported trigger"),
+    )
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    with Session(engine) as session, pytest.raises(ValueError, match="trigger must be"):
+        execution.execute_selected_sources(
+            session, ["alpha"], ollama_client=object(), trigger="automatic"
+        )
 
 
 def test_unauthorized_and_missing_sources_have_outcomes_without_pipeline(monkeypatch):

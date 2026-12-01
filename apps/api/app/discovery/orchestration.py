@@ -108,9 +108,16 @@ class AuthorizedSourceExtraction:
         self.transport = transport
         self.max_extracted_text_characters = max_extracted_text_characters
 
-    def extract(self, registry_source_id: str, source_url: str) -> AuthorizedExtractionResult:
+    def extract(
+        self, registry_source_id: str, source_url: str, *, trigger: str = "manual"
+    ) -> AuthorizedExtractionResult:
         """Authorize, fetch bounded HTML, then run the validated Ollama extraction."""
-        source = authorize_source_execution(registry_source_id, self.registry_path)
+        if trigger == "manual":
+            source = authorize_source_execution(registry_source_id, self.registry_path)
+        else:
+            source = authorize_source_execution(
+                registry_source_id, self.registry_path, trigger=trigger
+            )
         if source.id != registry_source_id:
             raise RegistryError("authorized source identity does not match request")
         if source.access["method"] not in _SUPPORTED_HTML_METHODS:

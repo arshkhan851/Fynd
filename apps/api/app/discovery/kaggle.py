@@ -131,10 +131,13 @@ class KaggleDiscoveryAdapter:
         except Exception as exc:
             raise _raise_api_error(exc) from exc
 
-    def discover(self) -> KaggleDiscoveryBatch:
+    def discover(self, *, trigger: str = "manual") -> KaggleDiscoveryBatch:
         # The guard must run before client construction/authentication or any request.
         try:
-            authorize_source_execution("kaggle", self.registry_path)
+            if trigger == "manual":
+                authorize_source_execution("kaggle", self.registry_path)
+            else:
+                authorize_source_execution("kaggle", self.registry_path, trigger=trigger)
         except RegistryError as exc:
             raise KaggleDiscoveryError(str(exc)) from exc
         api = self.api if self.api is not None else self._default_api()

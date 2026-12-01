@@ -26,6 +26,7 @@ _KAGGLE_ADAPTER = "app.discovery.kaggle"
 _KAGGLE_SOURCE_ID = "kaggle"
 
 ExecutionStatus = Literal["succeeded", "existing", "unauthorized", "not_found", "failed"]
+ExecutionTrigger = Literal["manual", "scheduled"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,10 +60,15 @@ def _validate_source_ids(source_ids: Sequence[str]) -> tuple[str, ...]:
 
 
 def _resolve_authorized_source(
-    source_id: str, registry_path: str | Path | None
+    source_id: str,
+    registry_path: str | Path | None,
+    trigger: ExecutionTrigger,
 ) -> tuple[SourceRecord | None, SourceExecutionOutcome | None]:
     try:
-        authorized = authorize_source_execution(source_id, registry_path)
+        if trigger == "manual":
+            authorized = authorize_source_execution(source_id, registry_path)
+        else:
+            authorized = authorize_source_execution(source_id, registry_path, trigger=trigger)
     except RegistryError as exc:
         message = str(exc)
         if "not registered" in message:
@@ -95,6 +101,7 @@ def _run_authorized_source(
     ollama_client: OllamaExtractionClient,
     registry_path: str | Path | None,
     fetch_transport: httpx.BaseTransport | None,
+    trigger: ExecutionTrigger,
 ) -> DiscoverySummary:
     """Run one allowlisted execution path using an already authorized source record.
 
@@ -111,6 +118,7 @@ def _run_authorized_source(
             ollama_client=ollama_client,
             registry_path=registry_path,
             fetch_transport=fetch_transport,
+            trigger=trigger,
         )
 
     if (
@@ -120,7 +128,8 @@ def _run_authorized_source(
     ):
         # Construction occurs only after the executor's fetch authorization.  The adapter
         # retains its own fail-closed guard for direct callers.
-        batch = KaggleDiscoveryAdapter(registry_path=registry_path).discover()
+        adapter = KaggleDiscoveryAdapter(registry_path=registry_path)
+        batch = adapter.discover() if trigger == "manual" else adapter.discover(trigger=trigger)
         if batch.registry_source_id != source.id:
             raise RegistryError("adapter output does not match the authorized source identity")
         return persist_candidates(
@@ -140,6 +149,7 @@ def execute_selected_sources(
     ollama_client: OllamaExtractionClient,
     registry_path: str | Path | None = None,
     fetch_transport: httpx.BaseTransport | None = None,
+    trigger: ExecutionTrigger = "manual",
 ) -> DiscoveryExecutionResult:
     """Execute one bounded batch of explicitly selected registry sources.
 
@@ -148,11 +158,15 @@ def execute_selected_sources(
     A nested transaction isolates an unexpected source failure from later selections. The
     caller retains ownership of the outer transaction and must commit or roll it back.
     """
+    if trigger not in {"manual", "scheduled"}:
+        raise ValueError("trigger must be 'manual' or 'scheduled'")
     selected_ids = _validate_source_ids(source_ids)
     outcomes: list[SourceExecutionOutcome] = []
 
     for source_id in selected_ids:
-        source, authorization_failure = _resolve_authorized_source(source_id, registry_path)
+        source, authorization_failure = _resolve_authorized_source(
+            source_id, registry_path, trigger
+        )
         if authorization_failure is not None:
             outcomes.append(authorization_failure)
             continue
@@ -166,6 +180,7 @@ def execute_selected_sources(
                     ollama_client=ollama_client,
                     registry_path=registry_path,
                     fetch_transport=fetch_transport,
+                    trigger=trigger,
                 )
         except Exception as exc:
             outcomes.append(

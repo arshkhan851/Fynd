@@ -755,6 +755,72 @@ class EvidenceReviewEvent(Base):
     )
 
 
+class DiscoveryScheduleState(Base):
+    """Latest scheduling cursor and active claim for one registry source.
+
+    Statuses are idle, running, succeeded, existing, unauthorized, failed, and
+    interrupted. Failure categories are authorization_denied, fetch_failed,
+    extraction_failed, validation_failed, persistence_failed, execution_failed,
+    and interrupted. This row is operational state, not an audit log.
+
+    """
+
+    __tablename__ = "discovery_schedule_state"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('idle', 'running', 'succeeded', 'existing', 'unauthorized', "
+            "'failed', 'interrupted')",
+            name="ck_discovery_schedule_state_status",
+        ),
+        CheckConstraint(
+            "claim_generation >= 0",
+            name="ck_discovery_schedule_state_claim_generation_nonnegative",
+        ),
+        CheckConstraint(
+            "(status = 'running' AND current_run_id IS NOT NULL "
+            "AND lease_expires_at IS NOT NULL AND last_attempt_at IS NOT NULL) OR "
+            "(status <> 'running' AND current_run_id IS NULL AND lease_expires_at IS NULL)",
+            name="ck_discovery_schedule_state_active_claim_fields",
+        ),
+        CheckConstraint(
+            "failure_category IS NULL OR failure_category IN "
+            "('authorization_denied', 'fetch_failed', 'extraction_failed', "
+            "'validation_failed', 'persistence_failed', 'execution_failed', 'interrupted')",
+            name="ck_discovery_schedule_state_failure_category",
+        ),
+        CheckConstraint(
+            "(status = 'unauthorized' AND failure_category IS NOT NULL "
+            "AND failure_category = 'authorization_denied') OR "
+            "(status = 'interrupted' AND failure_category IS NOT NULL "
+            "AND failure_category = 'interrupted') OR "
+            "(status = 'failed' AND failure_category IS NOT NULL AND failure_category IN "
+            "('fetch_failed', 'extraction_failed', 'validation_failed', "
+            "'persistence_failed', 'execution_failed')) OR "
+            "(status IN ('idle', 'running', 'succeeded', 'existing') "
+            "AND failure_category IS NULL)",
+            name="ck_discovery_schedule_state_failure_consistency",
+        ),
+        Index(
+            "ix_discovery_schedule_state_running_lease",
+            "lease_expires_at",
+            postgresql_where=text("status = 'running'"),
+        ),
+    )
+
+    source_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_success_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="idle", server_default=text("'idle'")
+    )
+    current_run_id: Mapped[uuid.UUID | None] = mapped_column()
+    claim_generation: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    failure_category: Mapped[str | None] = mapped_column(String(32))
+
+
 class DuplicateCandidate(Base):
     __tablename__ = "duplicate_candidates"
     __table_args__ = (

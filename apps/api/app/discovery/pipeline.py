@@ -19,6 +19,7 @@ def run_authorized_extraction_pipeline(
     ollama_client: OllamaExtractionClient,
     registry_path: str | Path | None = None,
     fetch_transport: httpx.BaseTransport | None = None,
+    trigger: str = "manual",
 ) -> DiscoverySummary:
     """Fetch, validate, and persist one source as unpublished candidate evidence.
 
@@ -30,5 +31,5 @@ def run_authorized_extraction_pipeline(
         ollama_client,
         registry_path=registry_path,
         transport=fetch_transport,
-    ).extract(registry_source_id, source_url)
+    ).extract(registry_source_id, source_url, trigger=trigger)
     return persist_extraction_candidate(session, extraction)

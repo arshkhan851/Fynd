@@ -1379,11 +1379,19 @@ def authorization_decision(
     today: date | None = None,
     environ: Any = None,
     operation: str | None = None,
+    trigger: str | None = None,
 ) -> AuthorizationDecision:
     """Return a fail-closed decision and actionable refusal reasons."""
     today = today or date.today()
     environ = os.environ if environ is None else environ
     reasons: list[str] = []
+    if trigger is not None:
+        if not isinstance(trigger, str) or trigger not in TRIGGERS:
+            reasons.append(f"unknown execution trigger '{trigger}'")
+        elif trigger not in (
+            source.use.get("triggers", ()) if isinstance(source.use, dict) else ()
+        ):
+            reasons.append(f"execution trigger '{trigger}' is not declared by the source")
     if operation is not None:
         if operation not in SOURCE_OPERATIONS:
             reasons.append(f"unknown source operation '{operation}'")
@@ -1442,7 +1450,8 @@ def authorization_decision(
     if due is None or due <= today:
         reasons.append("next audit due date must be in the future")
     terms = permission["terms_decision"]
-    if terms == "permission_required":
+    grant_required = terms == "permission_required" or trigger == "scheduled"
+    if grant_required:
         if grant["status"] != "granted":
             reasons.append("permission grant is not granted")
         else:
@@ -1464,7 +1473,7 @@ def authorization_decision(
                 )
             except RegistryError as exc:
                 reasons.append(str(exc))
-    elif terms != "allowed":
+    if terms not in {"allowed", "permission_required"}:
         reasons.append(f"terms decision '{terms}' does not authorize use")
     method = source.access["method"]
     robots = permission["robots_result"]
@@ -1527,11 +1536,12 @@ def authorize_source_execution(
     *,
     today: date | None = None,
     environ: Any = None,
+    trigger: str = "manual",
 ) -> SourceRecord:
     """Load and authorize a source before an adapter authenticates or connects.
 
-    This is deliberately fail-closed. Runtime trigger, frequency, and reservation checks are
-    not implemented in Step 2, so no live execution is enabled by this helper.
+    This is deliberately fail-closed. Trigger authorization is checked here; frequency and
+    reservation enforcement are not implemented by this helper.
     """
     if registry_path is None:
         registry_path = Path(__file__).resolve().parents[4] / "docs" / "sources" / "registry.toml"
@@ -1541,6 +1551,7 @@ def authorize_source_execution(
         registry_path,
         today=today,
         environ=environ,
+        trigger=trigger,
     )
 
 
@@ -1551,10 +1562,13 @@ def authorize_source_operation(
     *,
     today: date | None = None,
     environ: Any = None,
+    trigger: str | None = None,
 ) -> SourceRecord:
     """Authorize one explicit source operation, defaulting absent permissions to denied."""
     if operation not in SOURCE_OPERATIONS:
         raise RegistryError(f"unknown source operation '{operation}'")
+    if operation == "fetch" and trigger is None:
+        trigger = "manual"
     if registry_path is None:
         registry_path = Path(__file__).resolve().parents[4] / "docs" / "sources" / "registry.toml"
     registry = load_registry(registry_path, today=today)
@@ -1567,6 +1581,7 @@ def authorize_source_operation(
         today=today,
         environ=environ,
         operation=operation,
+        trigger=trigger,
     )
     if not decision.allowed:
         raise RegistryError(

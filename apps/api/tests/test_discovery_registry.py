@@ -1345,6 +1345,246 @@ def test_permission_grant_scope_and_frequency_coverage(tmp_path: Path) -> None:
     )
 
 
+def test_execution_authorization_requires_the_requested_declared_trigger(tmp_path: Path) -> None:
+    registry = _load_valid(tmp_path)
+    source = registry.sources[0]
+
+    denied = authorization_decision(
+        registry, source, today=TODAY, operation="fetch", trigger="scheduled"
+    )
+    assert any(
+        "execution trigger 'scheduled' is not declared" in reason
+        for reason in denied.reasons
+    )
+
+    scheduled_source = replace(
+        source,
+        use={**source.use, "triggers": ["scheduled"]},
+    )
+    allowed_trigger = authorization_decision(
+        registry,
+        scheduled_source,
+        today=TODAY,
+        operation="fetch",
+        trigger="scheduled",
+    )
+    assert not any("execution trigger" in reason for reason in allowed_trigger.reasons)
+
+    unsupported = authorization_decision(
+        registry, source, today=TODAY, operation="fetch", trigger="automatic"
+    )
+    assert any("unknown execution trigger 'automatic'" in reason for reason in unsupported.reasons)
+
+
+def _write_scheduled_authorization_registry(
+    tmp_path: Path,
+    *,
+    declared_triggers: tuple[str, ...],
+    grant_status: str,
+    grant_expiry: str,
+    grant_triggers: tuple[str, ...],
+    status: str = "approved",
+) -> Path:
+    content = _registry_text(
+        status=status,
+        contact="https://fynd.org/contact",
+        checked="2026-10-31",
+    ).replace("sample.test", "sample.org")
+    content = content.replace('triggers = ["manual"]', f'triggers = {list(declared_triggers)!r}')
+    content = content.replace('fetch = "unknown"', 'fetch = "allowed"')
+    if grant_status != "none":
+        scope = [
+            "field:title",
+            *(f"trigger:{value}" for value in grant_triggers),
+            "frequency:weekly",
+        ]
+        content = (
+            content.replace('status = "none"', f'status = "{grant_status}"')
+            .replace('requested_on = ""', 'requested_on = "2026-10-01"')
+            .replace('granted_on = ""', 'granted_on = "2026-10-02"')
+            .replace('expires_on = ""', f'expires_on = "{grant_expiry}"')
+            .replace('granted_by_role = ""', 'granted_by_role = "administrator"')
+            .replace('scope = []', f"scope = {scope!r}")
+            .replace('\nreference = ""', '\nreference = "fixture-grant"')
+            .replace("evidence_stored_offrepo = false", "evidence_stored_offrepo = true")
+        )
+    return _write_registry(tmp_path, content)
+
+
+@pytest.mark.parametrize(
+    (
+        "grant_status",
+        "grant_expiry",
+        "declared",
+        "grant_triggers",
+        "registry_status",
+        "expected_allowed",
+        "expected_reason",
+    ),
+    [
+        (
+            "none",
+            "",
+            ("scheduled",),
+            (),
+            "approved",
+            False,
+            "permission grant is not granted",
+        ),
+        (
+            "revoked",
+            "2026-12-01",
+            ("scheduled",),
+            ("scheduled",),
+            "auditing",
+            False,
+            "permission grant is not granted",
+        ),
+        (
+            "granted",
+            "2026-10-31",
+            ("scheduled",),
+            ("scheduled",),
+            "auditing",
+            False,
+            "permission grant has expired",
+        ),
+        (
+            "granted",
+            "2026-12-01",
+            ("manual",),
+            ("manual", "scheduled"),
+            "approved",
+            False,
+            "execution trigger 'scheduled' is not declared",
+        ),
+        (
+            "granted",
+            "2026-12-01",
+            ("scheduled",),
+            ("scheduled",),
+            "approved",
+            True,
+            None,
+        ),
+    ],
+)
+def test_scheduled_execution_requires_declaration_and_valid_grant(
+    tmp_path: Path,
+    monkeypatch,
+    grant_status,
+    grant_expiry,
+    declared,
+    grant_triggers,
+    registry_status,
+    expected_allowed,
+    expected_reason,
+) -> None:
+    monkeypatch.setattr(
+        "app.discovery.registry._permission_establishes_numeric_limits", lambda _source: True
+    )
+    path = _write_scheduled_authorization_registry(
+        tmp_path,
+        declared_triggers=declared,
+        grant_status=grant_status,
+        grant_expiry=(
+            "2026-12-01" if expected_reason == "permission grant has expired" else grant_expiry
+        ),
+        grant_triggers=grant_triggers,
+        status=registry_status,
+    )
+    registry = load_registry(path, today=TODAY)
+    source = registry.sources[0]
+    if expected_reason == "permission grant has expired":
+        grant = {**source.permission["grant"], "expires_on": grant_expiry}
+        source = replace(source, permission={**source.permission, "grant": grant})
+    decision = authorization_decision(
+        registry, source, today=TODAY, operation="fetch", trigger="scheduled"
+    )
+    assert decision.allowed is expected_allowed
+    if expected_reason:
+        assert any(expected_reason in reason for reason in decision.reasons)
+
+    if expected_allowed:
+        source = authorize_source_execution("sample", path, today=TODAY, trigger="scheduled")
+        assert source.use["triggers"] == ["scheduled"]
+    elif expected_reason == "permission grant has expired":
+        expired_path = _write_scheduled_authorization_registry(
+            tmp_path / "expired-config",
+            declared_triggers=declared,
+            grant_status=grant_status,
+            grant_expiry=grant_expiry,
+            grant_triggers=grant_triggers,
+            status=registry_status,
+        )
+        with pytest.raises(RegistryError, match="grant is expired"):
+            authorize_source_execution(
+                "sample", expired_path, today=TODAY, trigger="scheduled"
+            )
+    else:
+        with pytest.raises(RegistryError):
+            authorize_source_execution("sample", path, today=TODAY, trigger="scheduled")
+
+
+def test_manual_execution_keeps_terms_based_authorization_without_grant(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(
+        "app.discovery.registry._permission_establishes_numeric_limits", lambda _source: True
+    )
+    path = _write_scheduled_authorization_registry(
+        tmp_path,
+        declared_triggers=("manual",),
+        grant_status="none",
+        grant_expiry="",
+        grant_triggers=(),
+    )
+
+    source = authorize_source_execution("sample", path, today=TODAY)
+    assert source.use["triggers"] == ["manual"]
+
+
+def test_scheduled_grant_does_not_override_non_approved_source_status(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(
+        "app.discovery.registry._permission_establishes_numeric_limits", lambda _source: True
+    )
+    path = _write_scheduled_authorization_registry(
+        tmp_path,
+        declared_triggers=("scheduled",),
+        grant_status="granted",
+        grant_expiry="2026-12-01",
+        grant_triggers=("scheduled",),
+        status="auditing",
+    )
+
+    with pytest.raises(RegistryError, match="source status is auditing"):
+        authorize_source_execution("sample", path, today=TODAY, trigger="scheduled")
+
+
+def test_source_execution_authorizer_propagates_trigger(monkeypatch, tmp_path: Path) -> None:
+    calls = []
+
+    def authorize(source_id, operation, registry_path, **kwargs):
+        calls.append((source_id, operation, registry_path, kwargs))
+        return "authorized-source"
+
+    monkeypatch.setattr("app.discovery.registry.authorize_source_operation", authorize)
+    assert (
+        authorize_source_execution("sample", tmp_path / "registry.toml", trigger="scheduled")
+        == "authorized-source"
+    )
+    assert calls == [
+        (
+            "sample",
+            "fetch",
+            tmp_path / "registry.toml",
+            {"today": None, "environ": None, "trigger": "scheduled"},
+        )
+    ]
+
+
 def test_granted_permission_requires_explicit_valid_expiry(tmp_path: Path) -> None:
     granted_template = (
         _registry_text()
