@@ -14,6 +14,11 @@ from app.discovery.persistence import DiscoverySummary
 from app.discovery.registry import RegistryError
 
 
+@pytest.fixture(autouse=True)
+def fake_html_preparation(monkeypatch):
+    monkeypatch.setattr(execution, "prepare_html", lambda *a, **k: object())
+
+
 def _source(
     source_id,
     *,
@@ -49,13 +54,14 @@ def test_selected_source_execution_returns_structured_success(monkeypatch):
 
     monkeypatch.setattr(execution, "authorize_source_execution", authorize)
 
-    def run(session, source_id, source_url, **kwargs):
+    def run(session, source, prepared, **kwargs):
+        source_id, source_url = source.id, source.homepage_url
         calls.append(("pipeline", session, source_id, source_url, kwargs))
         return DiscoverySummary(discovered=1, skipped=2, skipped_fields=("format",))
 
-    monkeypatch.setattr(execution, "run_authorized_extraction_pipeline", run)
+    monkeypatch.setattr(execution, "_persist_source", run)
     engine = create_engine("sqlite+pysqlite:///:memory:")
-    with Session(engine) as session, session.begin():
+    with Session(engine) as session:
         result = execution.execute_selected_sources(
             session, ["alpha"], ollama_client=object(), registry_path="fixture.toml"
         )
@@ -82,14 +88,15 @@ def test_scheduled_trigger_is_forwarded_to_authorization_and_pipeline(monkeypatc
         calls.append(("authorize", source_id, registry_path, trigger))
         return source
 
-    def run(_session, source_id, _url, **kwargs):
+    def run(_session, source, prepared, **kwargs):
+        source_id = source.id
         calls.append(("pipeline", source_id, kwargs["trigger"]))
         return DiscoverySummary(discovered=1)
 
     monkeypatch.setattr(execution, "authorize_source_execution", authorize)
-    monkeypatch.setattr(execution, "run_authorized_extraction_pipeline", run)
+    monkeypatch.setattr(execution, "_persist_source", run)
     engine = create_engine("sqlite+pysqlite:///:memory:")
-    with Session(engine) as session, session.begin():
+    with Session(engine) as session:
         result = execution.execute_selected_sources(
             session, ["alpha"], ollama_client=object(), trigger="scheduled"
         )
@@ -111,11 +118,11 @@ def test_scheduled_authorization_denial_precedes_pipeline(monkeypatch):
     monkeypatch.setattr(execution, "authorize_source_execution", authorize)
     monkeypatch.setattr(
         execution,
-        "run_authorized_extraction_pipeline",
+        "_persist_source",
         lambda *_args, **_kwargs: pytest.fail("denied scheduled source reached pipeline"),
     )
     engine = create_engine("sqlite+pysqlite:///:memory:")
-    with Session(engine) as session, session.begin():
+    with Session(engine) as session:
         result = execution.execute_selected_sources(
             session, ["alpha"], ollama_client=object(), trigger="scheduled"
         )
@@ -138,7 +145,7 @@ def test_scheduled_denial_precedes_kaggle_adapter_construction(monkeypatch):
         lambda **_kwargs: pytest.fail("denied scheduled source constructed adapter"),
     )
     engine = create_engine("sqlite+pysqlite:///:memory:")
-    with Session(engine) as session, session.begin():
+    with Session(engine) as session:
         result = execution.execute_selected_sources(
             session, ["kaggle"], ollama_client=object(), trigger="scheduled"
         )
@@ -186,7 +193,7 @@ def test_scheduled_trigger_reaches_kaggle_adapter_reauthorization(monkeypatch):
         lambda *_args, **_kwargs: (events.append(("persist",)) or DiscoverySummary()),
     )
     engine = create_engine("sqlite+pysqlite:///:memory:")
-    with Session(engine) as session, session.begin():
+    with Session(engine) as session:
         result = execution.execute_selected_sources(
             session, ["kaggle"], ollama_client=object(), trigger="scheduled"
         )
@@ -198,6 +205,7 @@ def test_scheduled_trigger_reaches_kaggle_adapter_reauthorization(monkeypatch):
         ("client",),
         ("authenticate",),
         ("request",),
+        ("executor_authorization", "kaggle", "scheduled"),
         ("persist",),
     ]
 
@@ -226,11 +234,11 @@ def test_unauthorized_and_missing_sources_have_outcomes_without_pipeline(monkeyp
     monkeypatch.setattr(execution, "authorize_source_execution", authorize)
     monkeypatch.setattr(
         execution,
-        "run_authorized_extraction_pipeline",
+        "_persist_source",
         lambda *_args, **_kwargs: pytest.fail("pipeline ran for unavailable source"),
     )
     engine = create_engine("sqlite+pysqlite:///:memory:")
-    with Session(engine) as session, session.begin():
+    with Session(engine) as session:
         result = execution.execute_selected_sources(
             session, ["denied", "missing"], ollama_client=object()
         )
@@ -273,7 +281,8 @@ def test_source_failure_rolls_back_its_savepoint_and_later_source_succeeds(monke
     with engine.begin() as connection:
         connection.execute(text("CREATE TABLE execution_rows (source_id TEXT NOT NULL)"))
 
-    def run(session, source_id, _source_url, **_kwargs):
+    def run(session, source, prepared, **_kwargs):
+        source_id = source.id
         session.execute(
             text("INSERT INTO execution_rows (source_id) VALUES (:source_id)"),
             {"source_id": source_id},
@@ -282,8 +291,8 @@ def test_source_failure_rolls_back_its_savepoint_and_later_source_succeeds(monke
             raise RuntimeError("simulated pipeline failure")
         return DiscoverySummary(discovered=1)
 
-    monkeypatch.setattr(execution, "run_authorized_extraction_pipeline", run)
-    with Session(engine) as session, session.begin():
+    monkeypatch.setattr(execution, "_persist_source", run)
+    with Session(engine) as session:
         result = execution.execute_selected_sources(
             session, ["first", "second"], ollama_client=object()
         )
@@ -301,17 +310,45 @@ def test_persistence_failure_summary_is_not_reported_as_success(monkeypatch):
     _install_registry(monkeypatch, ["alpha"])
     monkeypatch.setattr(
         execution,
-        "run_authorized_extraction_pipeline",
+        "_persist_source",
         lambda *_args, **_kwargs: DiscoverySummary(failed=1),
     )
     engine = create_engine("sqlite+pysqlite:///:memory:")
-    with Session(engine) as session, session.begin():
+    with Session(engine) as session:
         result = execution.execute_selected_sources(
             session, ["alpha"], ollama_client=object()
         )
     assert result.outcomes[0].status == "failed"
     assert result.outcomes[0].persistence == DiscoverySummary(failed=1)
     assert result.outcomes[0].reason == "persistence reported a candidate failure"
+
+
+def test_all_sources_are_prepared_before_any_database_transaction(monkeypatch):
+    _install_registry(monkeypatch, ["first", "second"])
+    events = []
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    with Session(engine) as session:
+        def prepare(source, **kwargs):
+            assert not session.in_transaction()
+            events.append("prepare:" + source.id)
+            return object()
+
+        def persist(_session, source, prepared, **kwargs):
+            assert session.in_transaction()
+            events.append("persist:" + source.id)
+            return DiscoverySummary(discovered=1)
+
+        monkeypatch.setattr(execution, "_prepare_source", prepare)
+        monkeypatch.setattr(execution, "_persist_source", persist)
+        execution.execute_selected_sources(session, ["first", "second"], ollama_client=object())
+    assert events == ["prepare:first", "prepare:second", "persist:first", "persist:second"]
+
+
+def test_active_caller_transaction_is_refused_before_discovery(monkeypatch):
+    monkeypatch.setattr(execution, "_prepare_source", lambda *a, **k: pytest.fail("remote work"))
+    with Session(create_engine("sqlite+pysqlite:///:memory:")) as session, session.begin():
+        with pytest.raises(ValueError, match="active transaction"):
+            execution.execute_selected_sources(session, ["first"], ollama_client=object())
 
 
 def test_kaggle_source_routes_to_official_client_and_shared_persistence(monkeypatch):
@@ -345,7 +382,7 @@ def test_kaggle_source_routes_to_official_client_and_shared_persistence(monkeypa
     monkeypatch.setattr(execution, "KaggleDiscoveryAdapter", FakeAdapter)
     monkeypatch.setattr(
         execution,
-        "run_authorized_extraction_pipeline",
+        "prepare_html",
         lambda *_args, **_kwargs: pytest.fail("HTML pipeline ran for an official-client source"),
     )
 
@@ -355,7 +392,7 @@ def test_kaggle_source_routes_to_official_client_and_shared_persistence(monkeypa
 
     monkeypatch.setattr(execution, "persist_candidates", persist)
     engine = create_engine("sqlite+pysqlite:///:memory:")
-    with Session(engine) as session, session.begin():
+    with Session(engine) as session:
         result = execution.execute_selected_sources(
             session, ["kaggle"], ollama_client=object(), registry_path="fixture.toml"
         )
@@ -387,7 +424,7 @@ def test_official_client_adapter_identity_mismatch_fails_before_persistence(monk
         lambda *_args, **_kwargs: pytest.fail("spoofed adapter result reached persistence"),
     )
     engine = create_engine("sqlite+pysqlite:///:memory:")
-    with Session(engine) as session, session.begin():
+    with Session(engine) as session:
         result = execution.execute_selected_sources(session, ["kaggle"], ollama_client=object())
 
     assert result.outcomes[0].status == "failed"
@@ -399,7 +436,7 @@ def test_unsupported_adapter_configuration_fails_closed_without_execution(monkey
     monkeypatch.setattr(execution, "authorize_source_execution", lambda *_args: source)
     monkeypatch.setattr(
         execution,
-        "run_authorized_extraction_pipeline",
+        "_persist_source",
         lambda *_args, **_kwargs: pytest.fail("unsupported source reached HTML pipeline"),
     )
     monkeypatch.setattr(
@@ -408,7 +445,7 @@ def test_unsupported_adapter_configuration_fails_closed_without_execution(monkey
         lambda **_kwargs: pytest.fail("unsupported source constructed an adapter"),
     )
     engine = create_engine("sqlite+pysqlite:///:memory:")
-    with Session(engine) as session, session.begin():
+    with Session(engine) as session:
         result = execution.execute_selected_sources(session, ["alpha"], ollama_client=object())
 
     assert result.outcomes[0] == execution.SourceExecutionOutcome(
@@ -428,7 +465,7 @@ def test_unauthorized_kaggle_never_constructs_adapter(monkeypatch):
         lambda **_kwargs: pytest.fail("unauthorized source constructed an adapter"),
     )
     engine = create_engine("sqlite+pysqlite:///:memory:")
-    with Session(engine) as session, session.begin():
+    with Session(engine) as session:
         result = execution.execute_selected_sources(session, ["kaggle"], ollama_client=object())
 
     assert result.outcomes[0].status == "unauthorized"

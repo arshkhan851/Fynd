@@ -21,7 +21,6 @@ from app.discovery import (  # noqa: E402
     execution,
     orchestration,
     persistence,
-    run_authorized_extraction_pipeline,
 )
 from app.discovery import persist_candidates as _persist_candidates  # noqa: E402
 from app.discovery.candidates import (  # noqa: E402
@@ -37,6 +36,7 @@ from app.discovery.extraction_persistence import (  # noqa: E402
 )
 from app.discovery.ollama import OllamaExtractionClient  # noqa: E402
 from app.discovery.orchestration import AuthorizedExtractionResult  # noqa: E402
+from app.discovery.pipeline import prepare_html  # noqa: E402
 from app.models import (  # noqa: E402
     Competition,
     CompetitionSource,
@@ -171,14 +171,14 @@ def _run_pipeline_to_fixture_candidate(db_session, monkeypatch, *, suffix="Pipel
     client = OllamaExtractionClient(
         model="fixture-model", transport=httpx.MockTransport(model)
     )
-    summary = run_authorized_extraction_pipeline(
-        db_session,
+    prepared = prepare_html(
         registry_source_id,
         source_url,
         ollama_client=client,
         fetch_transport=httpx.MockTransport(fetch),
     )
     client.close()
+    summary = persist_extraction_candidate(db_session, prepared)
     return summary, source_url, events
 
 
@@ -273,13 +273,13 @@ def test_pipeline_persistence_failure_rolls_back_all_candidate_rows(
         model="fixture-model", transport=httpx.MockTransport(model)
     )
     try:
-        summary = run_authorized_extraction_pipeline(
-            db_session,
+        prepared = prepare_html(
             registry_source_id,
             source_url,
             ollama_client=client,
             fetch_transport=httpx.MockTransport(fetch),
         )
+        summary = persist_extraction_candidate(db_session, prepared)
     finally:
         client.close()
 
@@ -311,7 +311,7 @@ def test_pipeline_persistence_failure_rolls_back_all_candidate_rows(
     ) == 0
 
 
-def test_task6f_selected_source_execution_persists_unpublished_candidate(
+def test_prepared_execution_persists_unpublished_candidate(
     db_session, monkeypatch
 ):
     publisher_name = f"Task 6F Execution {uuid4().hex}"
@@ -373,11 +373,13 @@ def test_task6f_selected_source_execution_persists_unpublished_candidate(
             model="fixture-model",
             transport=httpx.MockTransport(model_response),
         ) as client:
-            result = execution.execute_selected_sources(
-                db_session,
-                [registry_source_id],
-                ollama_client=client,
+            trusted = authorize_for_execution(registry_source_id, None)
+            prepared = execution._prepare_source(
+                trusted, ollama_client=client, registry_path=None, trigger="manual",
                 fetch_transport=httpx.MockTransport(fetch_page),
+            )
+            result = execution._persist_prepared_sources(
+                db_session, [(trusted, None, prepared)],
             )
 
         assert events == [
@@ -385,6 +387,7 @@ def test_task6f_selected_source_execution_persists_unpublished_candidate(
             "fetch_authorization",
             "fetch",
             "model",
+            "execution_authorization",
         ]
         assert len(result.outcomes) == 1
         outcome = result.outcomes[0]

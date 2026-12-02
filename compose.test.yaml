@@ -1,0 +1,21 @@
+services:
+  db:
+    image: postgres:17.6
+    environment:
+      POSTGRES_DB: fynd_test
+      POSTGRES_USER: fynd_test_user
+      POSTGRES_PASSWORD: ${FYND_TEST_PG_PASSWORD:?Set FYND_TEST_PG_PASSWORD in the current process}
+    ports:
+      # Select and check an available local port immediately before startup.
+      - target: 5432
+        published: "${FYND_TEST_PG_HOST_PORT:?Set FYND_TEST_PG_HOST_PORT before startup}"
+        host_ip: 127.0.0.1
+        protocol: tcp
+    tmpfs:
+      - /var/lib/postgresql/data
+    restart: "no"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 5

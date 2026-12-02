@@ -32,6 +32,7 @@ class AuthorizedExtractionResult:
     source_kind: str
     allowed_hosts: tuple[str, ...]
     observations: dict[str, ExtractionObservation]
+    source_text: str = ""
 
 
 class SourceContentError(RuntimeError):
@@ -152,5 +153,6 @@ class AuthorizedSourceExtraction:
             publisher_name=source.publisher_name,
             source_kind=source.source_kind,
             allowed_hosts=tuple(sorted(allowed_hosts)),
+            source_text=source_text,
             observations=observations,
         )

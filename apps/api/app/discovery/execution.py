@@ -8,12 +8,14 @@ from pathlib import Path
 from typing import Literal
 
 import httpx
+from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session
 
+from app.discovery.extraction_persistence import persist_extraction_candidate
 from app.discovery.kaggle import KaggleDiscoveryAdapter
 from app.discovery.ollama import OllamaExtractionClient
 from app.discovery.persistence import DiscoverySummary, persist_candidates
-from app.discovery.pipeline import run_authorized_extraction_pipeline
+from app.discovery.pipeline import prepare_html
 from app.discovery.registry import (
     RegistryError,
     SourceRecord,
@@ -94,16 +96,15 @@ def _resolve_authorized_source(
     return authorized, None
 
 
-def _run_authorized_source(
-    session: Session,
+def _prepare_source(
     source: SourceRecord,
     *,
     ollama_client: OllamaExtractionClient,
     registry_path: str | Path | None,
     fetch_transport: httpx.BaseTransport | None,
     trigger: ExecutionTrigger,
-) -> DiscoverySummary:
-    """Run one allowlisted execution path using an already authorized source record.
+) -> object:
+    """Prepare one allowlisted source without opening a database transaction.
 
     The registry adapter string is deliberately not imported or invoked dynamically.  New
     execution paths must be added here with an explicit source and access-method contract.
@@ -111,8 +112,7 @@ def _run_authorized_source(
     """
     method = source.access.get("method")
     if method in _HTML_ACCESS_METHODS:
-        return run_authorized_extraction_pipeline(
-            session,
+        return prepare_html(
             source.id,
             source.homepage_url,
             ollama_client=ollama_client,
@@ -132,14 +132,19 @@ def _run_authorized_source(
         batch = adapter.discover() if trigger == "manual" else adapter.discover(trigger=trigger)
         if batch.registry_source_id != source.id:
             raise RegistryError("adapter output does not match the authorized source identity")
-        return persist_candidates(
-            session,
-            batch.candidates,
-            set(source.access["allowed_hosts"]),
-            registry_source_id=source.id,
-        )
+        return batch.candidates
 
     raise RegistryError("source adapter configuration is not supported by controlled execution")
+
+
+def _persist_source(session, source, prepared, *, registry_path, trigger):
+    current, failure = _resolve_authorized_source(source.id, registry_path, trigger)
+    if failure is not None or current != source:
+        raise RegistryError("source authorization changed before persistence")
+    if source.access.get("method") in _HTML_ACCESS_METHODS:
+        return persist_extraction_candidate(session, prepared)
+    return persist_candidates(session, prepared, set(current.access["allowed_hosts"]),
+                              registry_source_id=source.id)
 
 
 def execute_selected_sources(
@@ -153,34 +158,55 @@ def execute_selected_sources(
 ) -> DiscoveryExecutionResult:
     """Execute one bounded batch of explicitly selected registry sources.
 
-    Each source uses its registry homepage URL and is authorized before pipeline invocation;
-    the pipeline rechecks fetch authorization and persistence rechecks store/review permission.
-    A nested transaction isolates an unexpected source failure from later selections. The
-    caller retains ownership of the outer transaction and must commit or roll it back.
+    All remote work is prepared before persistence begins. The supplied Session must be
+    clean (no active transaction); callers retain ownership of the resulting persistence
+    transaction and must commit or roll it back. Per-source savepoints isolate failures.
+    For enforced process deadlines use runtime.execute_discovery with a session factory.
     """
     if trigger not in {"manual", "scheduled"}:
         raise ValueError("trigger must be 'manual' or 'scheduled'")
     selected_ids = _validate_source_ids(source_ids)
-    outcomes: list[SourceExecutionOutcome] = []
-
+    bind = session.get_bind()
+    if session.in_transaction() or (isinstance(bind, Connection) and bind.in_transaction()):
+        raise ValueError("discovery requires a session without an active transaction")
+    prepared_sources = []
     for source_id in selected_ids:
         source, authorization_failure = _resolve_authorized_source(
             source_id, registry_path, trigger
         )
         if authorization_failure is not None:
-            outcomes.append(authorization_failure)
+            prepared_sources.append((None, authorization_failure, None))
             continue
 
         assert source is not None
         try:
+            prepared = _prepare_source(
+                source, ollama_client=ollama_client, registry_path=registry_path,
+                fetch_transport=fetch_transport, trigger=trigger,
+            )
+            prepared_sources.append((source, None, prepared))
+        except Exception as exc:
+            prepared_sources.append((None, SourceExecutionOutcome(
+                source_id, "failed", source.homepage_url,
+                reason=f"execution failed ({type(exc).__name__})",
+            ), None))
+
+    return _persist_prepared_sources(session, prepared_sources,
+                                     registry_path=registry_path, trigger=trigger)
+
+
+def _persist_prepared_sources(session, prepared_sources, *, registry_path=None, trigger="manual"):
+    """Parent-only persistence phase; contains no remote discovery calls."""
+    outcomes = []
+    for source, failure, prepared in prepared_sources:
+        if failure is not None:
+            outcomes.append(failure)
+            continue
+        source_id = source.id
+        try:
             with session.begin_nested():
-                summary = _run_authorized_source(
-                    session,
-                    source,
-                    ollama_client=ollama_client,
-                    registry_path=registry_path,
-                    fetch_transport=fetch_transport,
-                    trigger=trigger,
+                summary = _persist_source(
+                    session, source, prepared, registry_path=registry_path, trigger=trigger,
                 )
         except Exception as exc:
             outcomes.append(

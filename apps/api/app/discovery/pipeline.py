@@ -3,16 +3,16 @@
 from pathlib import Path
 
 import httpx
+from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session
 
 from app.discovery.extraction_persistence import persist_extraction_candidate
 from app.discovery.ollama import OllamaExtractionClient
-from app.discovery.orchestration import AuthorizedSourceExtraction
+from app.discovery.orchestration import AuthorizedExtractionResult, AuthorizedSourceExtraction
 from app.discovery.persistence import DiscoverySummary
 
 
-def run_authorized_extraction_pipeline(
-    session: Session,
+def prepare_html(
     registry_source_id: str,
     source_url: str,
     *,
@@ -20,16 +20,27 @@ def run_authorized_extraction_pipeline(
     registry_path: str | Path | None = None,
     fetch_transport: httpx.BaseTransport | None = None,
     trigger: str = "manual",
-) -> DiscoverySummary:
-    """Fetch, validate, and persist one source as unpublished candidate evidence.
-
-    Fetch authorization is checked by ``AuthorizedSourceExtraction``. Persistence then
-    independently rechecks store and internal-review permissions through Task 6D.
-    The caller owns the supplied Ollama client's lifecycle and the SQLAlchemy transaction.
-    """
-    extraction = AuthorizedSourceExtraction(
+) -> AuthorizedExtractionResult:
+    """Remote discovery only; no session and no persistence."""
+    return AuthorizedSourceExtraction(
         ollama_client,
         registry_path=registry_path,
         transport=fetch_transport,
     ).extract(registry_source_id, source_url, trigger=trigger)
+
+
+def run_authorized_extraction_pipeline(
+    session: Session, registry_source_id: str, source_url: str, *,
+    ollama_client: OllamaExtractionClient, registry_path: str | Path | None = None,
+    fetch_transport: httpx.BaseTransport | None = None, trigger: str = "manual",
+) -> DiscoverySummary:
+    """Compatibility entry point. A real Session must have no active transaction."""
+    if isinstance(session, Session):
+        bind = session.get_bind()
+        if session.in_transaction() or (isinstance(bind, Connection) and bind.in_transaction()):
+            raise ValueError("discovery requires a session without an active transaction")
+    extraction = prepare_html(
+        registry_source_id, source_url, ollama_client=ollama_client,
+        registry_path=registry_path, fetch_transport=fetch_transport, trigger=trigger,
+    )
     return persist_extraction_candidate(session, extraction)

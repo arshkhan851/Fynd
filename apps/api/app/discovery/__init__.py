@@ -1,14 +1,26 @@
 """Reusable discovery primitives; source adapters can be added independently."""
 
-from app.discovery.candidates import DiscoveryCandidate
-from app.discovery.execution import (
-    DiscoveryExecutionResult,
-    SourceExecutionOutcome,
-    execute_selected_sources,
-)
-from app.discovery.extraction_persistence import persist_extraction_candidate
-from app.discovery.persistence import DiscoverySummary, persist_candidates
-from app.discovery.pipeline import run_authorized_extraction_pipeline
+from importlib import import_module
+
+# Preserve public imports without loading the database in discovery-only workers.
+_EXPORTS = {
+    "DiscoveryCandidate": "candidates",
+    "DiscoveryExecutionResult": "execution",
+    "SourceExecutionOutcome": "execution",
+    "execute_selected_sources": "execution",
+    "persist_extraction_candidate": "extraction_persistence",
+    "DiscoverySummary": "persistence",
+    "persist_candidates": "persistence",
+    "run_authorized_extraction_pipeline": "pipeline",
+}
+
+
+def __getattr__(name):
+    if name not in _EXPORTS:
+        raise AttributeError(name)
+    value = getattr(import_module(f"app.discovery.{_EXPORTS[name]}"), name)
+    globals()[name] = value
+    return value
 
 __all__ = [
     "DiscoveryCandidate",
