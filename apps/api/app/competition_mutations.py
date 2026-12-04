@@ -1,0 +1,299 @@
+"""Competition-first canonical writes; authorization remains with the calling service.
+
+The caller owns the outer transaction. This context owns a savepoint and increments
+once after a successful operation. It never commits or grants publication permission.
+It guards application helpers, not arbitrary SQL or a malicious in-process caller.
+"""
+
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+from sqlalchemy import event, inspect, select
+from sqlalchemy.orm import Session, object_session
+
+from app.models import (
+    Competition,
+    CompetitionCategory,
+    CompetitionOrganizer,
+    CompetitionPrize,
+    CompetitionSource,
+    CompetitionTopic,
+    FieldEvidence,
+)
+
+
+class CanonicalMutationError(ValueError):
+    """A canonical write lacks a valid context or uses a stale revision."""
+
+
+_active: ContextVar[tuple[Session, Competition, object] | None] = ContextVar(
+    "canonical_write", default=None
+)
+
+_approved = ContextVar("canonical_approved_changes", default=None)
+_initial_insert = ContextVar("canonical_initial_insert", default=None)
+
+_BLOCKED = "fynd_canonical_flush_protection"
+_CANONICAL_LINKS = (CompetitionCategory, CompetitionOrganizer, CompetitionPrize, CompetitionTopic)
+
+
+def _pending_canonical(session: Session) -> set:
+    """Inspect ORM history only: no SQL, lazy loads, or flushes."""
+    result = set()
+    for value in set(session.new) | set(session.dirty) | set(session.deleted):
+        state = inspect(value)
+        if isinstance(value, Competition):
+            attributes = [column.key for column in state.mapper.column_attrs] + [
+                "category_links", "organizer_links", "topic_links", "prizes"
+            ]
+            canonical = (
+                value in session.new or value in session.deleted
+                or any(state.attrs[key].history.has_changes() for key in attributes)
+            )
+        elif isinstance(value, _CANONICAL_LINKS):
+            canonical = True
+        elif isinstance(value, CompetitionSource):
+            # New discovery provenance is candidate-only; existing provenance is protected.
+            canonical = value not in session.new and (
+                value in session.deleted
+                or any(state.attrs[c.key].history.has_changes() for c in state.mapper.column_attrs)
+            )
+        elif isinstance(value, FieldEvidence):
+            history = state.attrs.review_state.history
+            canonical = "selected" in (
+                *history.added, *history.deleted, state.dict.get("review_state")
+            ) or (
+                state.persistent and (
+                    "review_state" not in state.dict
+                    or (bool(history.added) and not history.deleted)
+                )
+            )
+        else:
+            canonical = False
+        if canonical:
+            result.add(value)
+    return result
+
+
+def _end_rejected_transaction(session, previous_transaction):
+    # Only an explicit outer rollback resets protection; savepoint rollback does not.
+    if previous_transaction.parent is None:
+        session.info.pop(_BLOCKED, None)
+
+
+def _refuse_unresolved_flush(session, _flush_context, _instances):
+    active = _active.get()
+    initial = _initial_insert.get()
+    if (not session.info.get(_BLOCKED)
+            and (active is None or active[0] is not session)
+            and (initial is None or initial[0] is not session)):
+        return
+    pending = _pending_canonical(session)
+    if initial is not None and initial[0] is session:
+        _, value, fields, savepoint = initial
+        state = inspect(value)
+        if (session.get_nested_transaction() is savepoint
+                and value in session.new and value not in session.deleted
+                and object_session(value) is session
+                and all(state.dict.get(key) == expected
+                        and type(state.dict.get(key)) is type(expected)
+                        for key, expected in fields.items())
+                and all(not attr.history.has_changes() or (
+                    key in fields and state.dict.get(key) == fields[key]
+                ) for key, attr in state.attrs.items())):
+            pending.discard(value)
+    active = _active.get()
+    if active is not None and active[0] is session:
+        require_canonical_write(active[1], session)
+        pending = {
+            v for v in pending
+            if (_approved.get() or {}).get(v, (None, {}))[0] != _fingerprint(session, v)
+        }
+    if pending:
+        raise CanonicalMutationError(
+            "unscoped canonical changes remain pending; explicitly revert or roll back them"
+        )
+
+
+
+def _fingerprint(session, value):
+    state = inspect(value)
+    return (value in session.new, value in session.deleted, tuple(
+        (key, repr(attr.history.added), repr(attr.history.deleted))
+        for key, attr in state.attrs.items() if attr.history.has_changes()
+    ))
+
+
+def write_canonical_fields(value, fields, *, session=None, insert=False, delete=False):
+    """Apply declared values to one exact object, after validating all earlier pending work.
+
+    No scope is opened. Flush permission is the resulting history of this target
+    only. Internal flushes may clear histories; subsequent writes validate afresh.
+    """
+    active = _active.get()
+    if active is None:
+        raise CanonicalMutationError("canonical mutation requires the shared write context")
+    db, competition, _ = active
+    if session is not None and session is not db:
+        raise CanonicalMutationError("wrong mutation session")
+    require_canonical_write(competition, db)
+    _refuse_unresolved_flush(db, None, None)
+    state = inspect(value)
+    if value is not competition and state.dict.get("competition_id") != competition.id:
+        raise CanonicalMutationError("unexpected target competition")
+    if not isinstance(value, (Competition, FieldEvidence, *_CANONICAL_LINKS)):
+        raise CanonicalMutationError("unsupported canonical target")
+    # Only a prior explicit declaration may contribute permission. Never infer
+    # permission from pending histories, including candidate-only evidence edits.
+    previous = _approved.get().get(value)
+    prior = previous[1] if previous and previous[0] == _fingerprint(db, value) else {}
+    expected = {**prior, **fields}
+    if delete:
+        if fields or insert or value in db.new:
+            raise CanonicalMutationError("invalid declared deletion")
+        db.delete(value)
+    else:
+        for name, intended in fields.items():
+            setattr(value, name, intended)
+        if insert:
+            db.add(value)
+    if any(attr.history.has_changes() and (
+        key not in expected or state.dict.get(key) != expected[key]
+    ) for key, attr in state.attrs.items()):
+        raise CanonicalMutationError("unexpected canonical field change")
+    _approved.get()[value] = (_fingerprint(db, value), expected.copy())
+    _refuse_unresolved_flush(db, None, None)
+
+
+def insert_unpublished_competition(session: Session) -> Competition:
+    """Insert only the declared blank revision-zero row in the caller's savepoint.
+
+    This permission lasts for this insertion flush only. Approval subsequently
+    enters canonical_write and increments revision once, from zero to one.
+    No pending history is adopted, and prior rejection protection is preserved.
+    """
+    if _active.get() is not None or _initial_insert.get() is not None:
+        raise CanonicalMutationError("nested canonical operations are not allowed")
+    guard_canonical_entry(session)
+    savepoint = session.get_nested_transaction()
+    if not session.in_transaction() or savepoint is None:
+        raise CanonicalMutationError("initial insertion requires a caller-owned savepoint")
+    fields = {"is_published": False, "publication_state": "unpublished", "revision": 0}
+    competition = Competition(**fields)
+    token = _initial_insert.set((session, competition, fields, savepoint))
+    try:
+        session.add(competition)
+        _refuse_unresolved_flush(session, None, None)
+        session.flush()
+        return competition
+    except Exception:
+        # A caller catching this error must not subsequently flush rejected work.
+        # Installing protection does not discard or roll back caller-owned state.
+        try:
+            guard_canonical_entry(session)
+        except CanonicalMutationError:
+            pass
+        raise
+    finally:
+        _initial_insert.reset(token)
+
+
+def add_organizer_link(session, competition, organizer_id):
+    fields = dict(competition_id=competition.id, organizer_id=organizer_id, role="organizer")
+    write_canonical_fields(CompetitionOrganizer(**fields), fields, session=session, insert=True)
+
+
+def publish_competition(session, competition):
+    write_canonical_fields(competition, dict(publication_state="published", is_published=True),
+                           session=session)
+
+
+def guard_canonical_entry(session: Session) -> None:
+    """Inspect before savepoints/queries without changing pending work.
+
+    After rejection, all canonical flushes require the shared context, including
+    changes to newly dirty objects. Restoring fields permits unrelated work and
+    contextual writes; protection remains until explicit outer rollback. An outer
+    rollback resets protection. Listeners remain installed but are then inert.
+    Existing provenance is conservative: loaded relationships cannot prove complete,
+    current candidate-only association (collections may be filtered or stale).
+    Resolve/rollback pending provenance and use an authorized write context instead.
+    This does not guard arbitrary SQL or sessions that never enter these services.
+    """
+    if _pending_canonical(session):
+        session.info[_BLOCKED] = True
+        if not event.contains(session, "before_flush", _refuse_unresolved_flush):
+            event.listen(session, "before_flush", _refuse_unresolved_flush)
+            event.listen(session, "after_soft_rollback", _end_rejected_transaction)
+        raise CanonicalMutationError("unscoped canonical changes must be resolved before mutation")
+
+
+def require_canonical_write(competition: Competition, session: Session | None = None) -> None:
+    active = _active.get()
+    if (
+        active is None
+        or active[1] is not competition
+        or (session is not None and active[0] is not session)
+        or object_session(competition) is not active[0]
+        or active[0].get_nested_transaction() is not active[2]
+    ):
+        raise CanonicalMutationError("canonical mutation requires the shared write context")
+
+
+def locked_competition(session: Session, competition_id: int) -> Competition:
+    active = _active.get()
+    if active is None or active[0] is not session or active[1].id != competition_id:
+        raise CanonicalMutationError("competition must be locked before dependent rows")
+    require_canonical_write(active[1], session)
+    return active[1]
+
+
+@contextmanager
+def canonical_write(session: Session, competition_id: int, *, expected_revision: int):
+    if _active.get() is not None or _initial_insert.get() is not None:
+        raise CanonicalMutationError("nested canonical operations are not allowed")
+    guard_canonical_entry(session)
+    if type(expected_revision) is not int or not 0 <= expected_revision < 2**63 - 1:
+        raise CanonicalMutationError("an explicit valid expected revision is required")
+    if type(competition_id) is not int or competition_id <= 0:
+        raise CanonicalMutationError("competition ID must be a positive integer")
+    if not session.in_transaction():
+        raise CanonicalMutationError("canonical write requires a caller-owned transaction")
+    with session.begin_nested() as savepoint:
+        competition = session.scalar(
+            select(Competition)
+            .where(Competition.id == competition_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if competition is None:
+            raise CanonicalMutationError("competition was not found")
+        if competition.revision != expected_revision:
+            raise CanonicalMutationError("competition revision is stale")
+        original_state = competition.publication_state
+        token = _active.set((session, competition, savepoint))
+        approved_token = _approved.set({})
+        try:
+            yield competition
+            require_canonical_write(competition, session)
+            if competition.revision != expected_revision:
+                raise CanonicalMutationError("revision may only be changed by the write context")
+            # Phase 3C-1 exposes initial publication only. Lifecycle approval comes later.
+            if original_state in {"cancelled", "removed"} and (
+                competition.publication_state != original_state
+            ):
+                raise CanonicalMutationError("restoration requires lifecycle approval")
+            if competition.is_published is not (
+                competition.publication_state in {"published", "cancelled"}
+            ):
+                raise CanonicalMutationError("publication state and compatibility flag disagree")
+            _refuse_unresolved_flush(session, None, None)
+            write_canonical_fields(competition, {"revision": expected_revision + 1},
+                                   session=session)
+            session.flush()
+        finally:
+            _approved.reset(approved_token)
+            _active.reset(token)
+
+
+event.listen(Session, "before_flush", _refuse_unresolved_flush)

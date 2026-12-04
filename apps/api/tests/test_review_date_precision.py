@@ -3,8 +3,19 @@ from datetime import date, datetime
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import inspect
+from sqlalchemy.orm import make_transient_to_detached
 
+from app import competition_mutations as writes
+from app.models import Competition, FieldEvidence
 from app.review.service import ReviewError, _apply_accepted_evidence
+
+
+@pytest.fixture(autouse=True)
+def fake_attachment(monkeypatch):
+    # SQL/session lifecycle stand-in; real mapped histories and canonical context.
+    # These date tests do not establish transaction or before_flush correctness.
+    monkeypatch.setattr(writes, "object_session", lambda value: value._test_session)
 
 
 class _NoSelectedEvidence:
@@ -14,17 +25,26 @@ class _NoSelectedEvidence:
 
 class _ReviewSession:
     def __init__(self, evidence, competition):
-        self._scalar_results = iter((evidence, competition))
+        self.competition = competition
+        competition._test_session = self
+        evidence._test_session = self
+        for value in (competition, evidence):
+            assert not any(attr.history.has_changes() for attr in inspect(value).attrs)
+        self.new = self.dirty = self.deleted = set()
+        self.info = {}
         self.flush_count = 0
 
     def in_transaction(self):
         return True
 
     def begin_nested(self):
-        return nullcontext()
+        return nullcontext(self)
+
+    def get_nested_transaction(self):
+        return self
 
     def scalar(self, _statement):
-        return next(self._scalar_results)
+        return self.competition
 
     def scalars(self, _statement):
         return _NoSelectedEvidence()
@@ -37,16 +57,21 @@ class _ReviewSession:
 
 
 def _competition(*, starts_on=None, starts_at=None, ends_on=None, ends_at=None):
-    return SimpleNamespace(
+    competition = Competition(
+        id=10, revision=0, publication_state="published", is_published=True,
         event_starts_on=starts_on,
         event_starts_at=starts_at,
         event_ends_on=ends_on,
         event_ends_at=ends_at,
     )
 
+    # Represent an already-loaded row, not an unflushed insert. No database I/O.
+    make_transient_to_detached(competition)
+    return competition
+
 
 def _evidence(field_name, value):
-    return SimpleNamespace(
+    evidence = FieldEvidence(
         id=1,
         competition_id=10,
         field_name=field_name,
@@ -56,11 +81,15 @@ def _evidence(field_name, value):
         reviewed_at=None,
     )
 
+    make_transient_to_detached(evidence)
+    return evidence
+
 
 def _accept(evidence, competition):
     session = _ReviewSession(evidence, competition)
     reviewer = SimpleNamespace(id="reviewer-id")
-    _apply_accepted_evidence(session, evidence, competition, reviewer)
+    with writes.canonical_write(session, 10, expected_revision=competition.revision):
+        _apply_accepted_evidence(session, evidence, competition, reviewer)
     result = evidence
     return result, session
 
@@ -91,10 +120,11 @@ def test_accepts_either_start_precision_when_end_is_absent(
     accepted, session = _accept(evidence, competition)
 
     assert accepted.review_state == "selected"
+    assert competition.revision == 1
     assert getattr(competition, expected_column) == expected_value
     assert competition.event_ends_on is None
     assert competition.event_ends_at is None
-    assert session.flush_count == 1
+    assert session.flush_count == 2
 
 
 @pytest.mark.parametrize(
@@ -138,7 +168,10 @@ def test_rejects_mixed_precision_in_either_acceptance_order(
     )
     session = _ReviewSession(evidence, competition)
 
-    with pytest.raises(ReviewError, match="mixed-precision event range requires human resolution"):
+    with (
+        pytest.raises(ReviewError, match="mixed-precision event range requires human resolution"),
+        writes.canonical_write(session, 10, expected_revision=competition.revision),
+    ):
         _apply_accepted_evidence(
             session, evidence, competition, SimpleNamespace(id="reviewer-id")
         )
@@ -149,6 +182,7 @@ def test_rejects_mixed_precision_in_either_acceptance_order(
         competition.event_ends_on,
         competition.event_ends_at,
     ) == canonical_before
+    assert competition.revision == 0
     assert evidence.review_state == "candidate"
     assert evidence.reviewed_at is None
     assert session.flush_count == 0
@@ -180,6 +214,7 @@ def test_accepts_valid_same_precision_event_pairs(
     accepted, _ = _accept(evidence, competition)
 
     assert accepted.review_state == "selected"
+    assert competition.revision == 1
     if expected_precision == "on":
         assert competition.event_starts_on == date(2027, 5, 10)
         assert competition.event_ends_on == date(2027, 5, 12)

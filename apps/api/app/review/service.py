@@ -11,6 +11,14 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.auth.models import User
+from app.competition_mutations import (
+    CanonicalMutationError,
+    canonical_write,
+    guard_canonical_entry,
+    locked_competition,
+    require_canonical_write,
+    write_canonical_fields,
+)
 from app.discovery.candidates import (
     DateOnlyObservation,
     DateTimeObservation,
@@ -31,9 +39,7 @@ from app.models import (
     SubmissionConsent,
 )
 
-
-class ReviewError(ValueError):
-    """A requested evidence review cannot be applied."""
+ReviewError = CanonicalMutationError
 
 
 class UnsupportedEvidenceField(ReviewError):
@@ -133,6 +139,7 @@ def _scalar_mapping(field_name: str) -> tuple[str, Callable[[Any], Any]]:
 
 
 def _apply_canonical_value(competition: Competition, evidence: FieldEvidence) -> None:
+    require_canonical_write(competition)
     field_name, validator = _scalar_mapping(evidence.field_name)
     value_key = evidence.field_name
     if field_name == "title":
@@ -143,10 +150,12 @@ def _apply_canonical_value(competition: Competition, evidence: FieldEvidence) ->
     if "|" in field_name:
         on_column, at_column = field_name.split("|")
         value, precision = value
-        setattr(competition, on_column, value if precision == "on" else None)
-        setattr(competition, at_column, value if precision == "at" else None)
+        write_canonical_fields(competition, {
+            on_column: value if precision == "on" else None,
+            at_column: value if precision == "at" else None,
+        })
     else:
-        setattr(competition, field_name, value)
+        write_canonical_fields(competition, {field_name: value})
 
 
 def _validate_event_date_precision(competition: Competition, evidence: FieldEvidence) -> None:
@@ -371,8 +380,10 @@ def accept_evidence(
     *,
     reviewer: User | None = None,
     commit: bool = True,
+    expected_revision: int | None = None,
 ) -> FieldEvidence:
     """Accept candidate evidence, optionally leaving the root transaction to its caller."""
+    guard_canonical_entry(session)
     if not commit and not session.in_transaction():
         raise ReviewError("caller-managed evidence acceptance requires an active transaction")
     transaction = _transaction(session) if commit else nullcontext()
@@ -380,46 +391,48 @@ def accept_evidence(
         evidence = session.get(FieldEvidence, evidence_id)
         if evidence is None:
             raise ReviewError(f"evidence {evidence_id} was not found")
-        competition = session.scalar(
-            select(Competition)
-            .where(Competition.id == evidence.competition_id)
-            .with_for_update()
-        )
-        if competition is None:
-            raise ReviewError(f"competition {evidence.competition_id} was not found")
-        evidence = session.scalar(
-            select(FieldEvidence).where(FieldEvidence.id == evidence_id).with_for_update()
-        )
-        if evidence is None or evidence.review_state != "candidate":
-            state = "missing" if evidence is None else evidence.review_state
-            raise ReviewError(f"evidence {evidence_id} is already {state}")
-        source = session.scalar(
-            select(CompetitionSource)
-            .where(CompetitionSource.id == evidence.source_id)
-            .with_for_update()
-        )
-        if source is None:
-            raise ReviewError("evidence source no longer exists")
-        if not source.registry_source_id:
-            raise ReviewError(
-                "legacy evidence without trusted registry identity cannot be accepted"
+        with canonical_write(
+            session, evidence.competition_id, expected_revision=expected_revision
+        ) as competition:
+            evidence = session.scalar(
+                select(FieldEvidence).where(FieldEvidence.id == evidence_id).with_for_update()
             )
-        try:
-            registered = authorize_source_operation(source.registry_source_id, "internal_review")
-        except RegistryError as exc:
-            raise ReviewError(str(exc)) from exc
-        try:
-            validate_source_url(source.source_url or "", set(registered.access["allowed_hosts"]))
-        except UnsafeSourceUrl as exc:
-            raise ReviewError("persisted source URL is not allowed for internal review") from exc
-        if not isinstance(reviewer, User) or reviewer.id is None:
-            raise ReviewError("a persisted reviewer identity is required")
-        persisted_reviewer = session.scalar(
-            select(User).where(User.id == reviewer.id, User.is_active.is_(True))
-        )
-        if persisted_reviewer is None:
-            raise ReviewError("reviewer does not exist or is inactive")
-        _apply_accepted_evidence(session, evidence, competition, persisted_reviewer)
+            if evidence is None or evidence.review_state != "candidate":
+                state = "missing" if evidence is None else evidence.review_state
+                raise ReviewError(f"evidence {evidence_id} is already {state}")
+            source = session.scalar(
+                select(CompetitionSource)
+                .where(CompetitionSource.id == evidence.source_id)
+                .with_for_update()
+            )
+            if source is None:
+                raise ReviewError("evidence source no longer exists")
+            if not source.registry_source_id:
+                raise ReviewError(
+                    "legacy evidence without trusted registry identity cannot be accepted"
+                )
+            try:
+                registered = authorize_source_operation(
+                    source.registry_source_id, "internal_review"
+                )
+            except RegistryError as exc:
+                raise ReviewError(str(exc)) from exc
+            try:
+                validate_source_url(
+                    source.source_url or "", set(registered.access["allowed_hosts"])
+                )
+            except UnsafeSourceUrl as exc:
+                raise ReviewError(
+                    "persisted source URL is not allowed for internal review"
+                ) from exc
+            if not isinstance(reviewer, User) or reviewer.id is None:
+                raise ReviewError("a persisted reviewer identity is required")
+            persisted_reviewer = session.scalar(
+                select(User).where(User.id == reviewer.id, User.is_active.is_(True))
+            )
+            if persisted_reviewer is None:
+                raise ReviewError("reviewer does not exist or is inactive")
+            _apply_accepted_evidence(session, evidence, competition, persisted_reviewer)
     return evidence
 
 
@@ -438,6 +451,7 @@ def accept_submission_evidence(
     """Accept only evidence matching a validated, locked organizer submission snapshot."""
     if not session.in_transaction():
         raise ReviewError("submission evidence acceptance requires the approval transaction")
+    competition = locked_competition(session, competition_id)
     submission = session.scalar(
         select(OrganizerSubmission)
         .where(OrganizerSubmission.id == submission_id)
@@ -466,11 +480,6 @@ def accept_submission_evidence(
         raise ReviewError("an authenticated administrator is required")
     if not session.in_transaction():
         raise ReviewError("submission approval transaction is no longer active")
-    competition = session.scalar(
-        select(Competition).where(Competition.id == competition_id).with_for_update()
-    )
-    if competition is None:
-        raise ReviewError("submission evidence competition was not found")
     evidence = session.scalar(
         select(FieldEvidence)
         .where(
@@ -514,6 +523,9 @@ def _apply_accepted_evidence(
     competition: Competition,
     reviewer: User,
 ) -> None:
+    require_canonical_write(competition, session)
+    if evidence.competition_id != competition.id:
+        raise ReviewError("evidence does not belong to the locked competition")
     if evidence.field_name != "category":
         _validate_scalar_field_key(evidence.field_name, evidence.field_key)
     category: Category | None = None
@@ -567,21 +579,18 @@ def _apply_accepted_evidence(
         ))
     now = datetime.now(UTC)
     for previous_evidence in previous:
-        previous_evidence.review_state = "superseded"
+        write_canonical_fields(previous_evidence, {"review_state": "superseded"}, session=session)
     if category is not None:
         session.flush()
         if category_link is None:
-            session.add(
-                CompetitionCategory(
-                    competition_id=competition.id,
-                    category_id=category.id,
-                    is_primary=category_is_primary,
-                )
-            )
+            fields = dict(competition_id=competition.id, category_id=category.id,
+                          is_primary=category_is_primary)
+            write_canonical_fields(CompetitionCategory(**fields), fields,
+                                   session=session, insert=True)
         elif category_is_primary:
-            category_link.is_primary = True
-    evidence.review_state = "selected"
-    evidence.reviewed_at = now
+            write_canonical_fields(category_link, {"is_primary": True}, session=session)
+    write_canonical_fields(evidence, {"review_state": "selected", "reviewed_at": now},
+                           session=session)
     session.add(EvidenceReviewEvent(
         evidence_id=evidence.id,
         reviewer_user_id=reviewer.id,
@@ -618,6 +627,7 @@ def create_category_proposal(
     *,
     is_primary: bool = False,
 ) -> FieldEvidence:
+    guard_canonical_entry(session)
     with _transaction(session), session.begin_nested():
         competition = session.scalar(
             select(Competition)
@@ -663,68 +673,68 @@ def unassign_category(
     category_slug: str,
     *,
     reviewer: User | None = None,
+    expected_revision: int | None = None,
 ) -> None:
+    guard_canonical_entry(session)
     with _transaction(session), session.begin_nested():
-        competition = session.scalar(
-            select(Competition)
-            .where(Competition.id == competition_id)
-            .with_for_update()
-        )
-        if competition is None:
-            raise ReviewError(f"competition {competition_id} was not found")
-        category = session.scalar(select(Category).where(Category.slug == category_slug))
-        if category is None:
-            raise ReviewError(f"canonical category '{category_slug}' does not exist")
-        link = session.scalar(
-            select(CompetitionCategory)
-            .where(
-                CompetitionCategory.competition_id == competition_id,
-                CompetitionCategory.category_id == category.id,
-            )
-            .with_for_update()
-        )
-        if link is None:
-            raise ReviewError(
-                f"category '{category_slug}' is not assigned to competition {competition_id}"
-            )
-        selected_evidence = session.scalars(
-            select(FieldEvidence)
-            .where(
-                FieldEvidence.competition_id == competition_id,
-                FieldEvidence.field_name == "category",
-                FieldEvidence.field_key == category.slug,
-                FieldEvidence.review_state == "selected",
-            )
-            .with_for_update()
-        ).all()
-        if not isinstance(reviewer, User) or reviewer.id is None:
-            raise ReviewError("a persisted reviewer identity is required")
-        persisted_reviewer = session.scalar(
-            select(User).where(User.id == reviewer.id, User.is_active.is_(True))
-        )
-        if persisted_reviewer is None:
-            raise ReviewError("reviewer does not exist or is inactive")
-
-        session.delete(link)
-        now = datetime.now(UTC)
-        for evidence in selected_evidence:
-            evidence.review_state = "superseded"
-            evidence.reviewed_at = now
-            session.add(
-                EvidenceReviewEvent(
-                    evidence_id=evidence.id,
-                    reviewer_user_id=persisted_reviewer.id,
-                    action="superseded",
-                    previous_state="selected",
-                    new_state="superseded",
+        with canonical_write(
+            session, competition_id, expected_revision=expected_revision
+        ):
+            category = session.scalar(select(Category).where(Category.slug == category_slug))
+            if category is None:
+                raise ReviewError(f"canonical category '{category_slug}' does not exist")
+            link = session.scalar(
+                select(CompetitionCategory)
+                .where(
+                    CompetitionCategory.competition_id == competition_id,
+                    CompetitionCategory.category_id == category.id,
                 )
+                .with_for_update()
             )
-        session.flush()
+            if link is None:
+                raise ReviewError(
+                    f"category '{category_slug}' is not assigned to competition {competition_id}"
+                )
+            selected_evidence = session.scalars(
+                select(FieldEvidence)
+                .where(
+                    FieldEvidence.competition_id == competition_id,
+                    FieldEvidence.field_name == "category",
+                    FieldEvidence.field_key == category.slug,
+                    FieldEvidence.review_state == "selected",
+                )
+                .with_for_update()
+            ).all()
+            if not isinstance(reviewer, User) or reviewer.id is None:
+                raise ReviewError("a persisted reviewer identity is required")
+            persisted_reviewer = session.scalar(
+                select(User).where(User.id == reviewer.id, User.is_active.is_(True))
+            )
+            if persisted_reviewer is None:
+                raise ReviewError("reviewer does not exist or is inactive")
+
+            write_canonical_fields(link, {}, session=session, delete=True)
+            now = datetime.now(UTC)
+            for evidence in selected_evidence:
+                write_canonical_fields(
+                    evidence, {"review_state": "superseded", "reviewed_at": now}, session=session
+                )
+                session.add(
+                    EvidenceReviewEvent(
+                        evidence_id=evidence.id,
+                        reviewer_user_id=persisted_reviewer.id,
+                        action="superseded",
+                        previous_state="selected",
+                        new_state="superseded",
+                    )
+                )
+            session.flush()
 
 
 def reject_evidence(
     session: Session, evidence_id: int, *, reviewer: User | None = None
 ) -> FieldEvidence:
+    guard_canonical_entry(session)
     with _transaction(session), session.begin_nested():
         evidence = session.scalar(
             select(FieldEvidence).where(FieldEvidence.id == evidence_id).with_for_update()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
@@ -15,6 +16,15 @@ from sqlalchemy.orm import Session
 
 from app.auth.email_address import normalize_email
 from app.auth.models import User
+from app.competition_mutations import (
+    CanonicalMutationError,
+    add_organizer_link,
+    canonical_write,
+    guard_canonical_entry,
+    insert_unpublished_competition,
+    publish_competition,
+    require_canonical_write,
+)
 from app.discovery.urls import UnsafeSourceUrl, normalize_source_url
 from app.evidence_vocabulary import REVIEW_SUPPORTED_EVIDENCE_FIELDS
 from app.models import (
@@ -677,7 +687,13 @@ def _record_approval_event(
     )
 
 
-def _publish_approved_competition(db: Session, competition: Competition) -> None:
+def _publish_approved_competition(
+    db: Session, competition: Competition, reviewer: User
+) -> None:
+    require_canonical_write(competition, db)
+    _admin_reviewer(db, reviewer)
+    if competition.publication_state not in {"unpublished", "published"}:
+        raise SubmissionStateConflictError("restoration requires a lifecycle review")
     # Narrow defense in depth: approval validates all prior sources before
     # writing, and this final check prevents publication with an unlinked or
     # non-organizer source. It is not a source-authorization policy decision.
@@ -693,7 +709,7 @@ def _publish_approved_competition(db: Session, competition: Competition) -> None
         raise SubmissionValidationError(
             "competition cannot be published with incomplete source provenance"
         )
-    competition.is_published = True
+    publish_competition(db, competition)
 
 
 def approve_submission(
@@ -703,11 +719,23 @@ def approve_submission(
     reviewer: User,
     existing_competition_id: int | None = None,
     existing_organizer_id: int | None = None,
+    expected_revision: int | None = None,
+    commit: bool = True,
 ) -> tuple[OrganizerSubmission, Competition]:
     """Approve a reviewed submission and publish its canonical competition atomically."""
+    # Outside the legacy transaction-owning handler: rejection must not roll back caller edits.
+    guard_canonical_entry(db)
+    if not commit and not db.in_transaction():
+        raise SubmissionStateConflictError("caller-managed approval requires an active transaction")
     try:
-        with db.begin_nested():
+        with db.begin_nested(), ExitStack() as writes:
             persisted_reviewer = _admin_reviewer(db, reviewer)
+            if existing_competition_id is not None:
+                competition = writes.enter_context(canonical_write(
+                    db, existing_competition_id, expected_revision=expected_revision
+                ))
+                if competition.publication_state not in {"unpublished", "published"}:
+                    raise SubmissionStateConflictError("restoration requires lifecycle approval")
             submission = _locked_submission(db, submission_id)
             if submission.status != "under_review":
                 raise SubmissionStateConflictError("Only submissions under review can be approved")
@@ -716,20 +744,12 @@ def approve_submission(
             _validate_approval_evidence_specs(evidence_specs)
 
             if existing_competition_id is None:
-                competition = Competition(is_published=False)
-                db.add(competition)
-                db.flush()
+                competition = insert_unpublished_competition(db)
+                competition = writes.enter_context(canonical_write(
+                    db, competition.id, expected_revision=0
+                ))
             else:
-                competition = db.scalar(
-                    select(Competition)
-                    .where(Competition.id == existing_competition_id)
-                    .with_for_update()
-                )
-                if competition is None:
-                    raise SubmissionValidationError("selected competition does not exist")
                 _validate_existing_competition_sources(db, competition)
-                if not competition.is_published:
-                    competition.is_published = False
 
             if existing_organizer_id is None:
                 organizer = Organizer(name=submission.organizer_name)
@@ -751,13 +771,7 @@ def approve_submission(
                 .with_for_update()
             )
             if organizer_link is None:
-                db.add(
-                    CompetitionOrganizer(
-                        competition_id=competition.id,
-                        organizer_id=organizer.id,
-                        role="organizer",
-                    )
-                )
+                add_organizer_link(db, competition, organizer.id)
 
             source = CompetitionSource(
                 competition_id=competition.id,
@@ -813,11 +827,17 @@ def approve_submission(
                 previous_status=previous_status,
             )
             db.flush()
-            _publish_approved_competition(db, competition)
+            _publish_approved_competition(db, competition, persisted_reviewer)
             db.flush()
 
-        db.commit()
+        if commit:
+            db.commit()
         return submission, competition
+    except CanonicalMutationError as exc:
+        if commit:
+            db.rollback()
+        raise SubmissionStateConflictError(str(exc)) from exc
     except Exception:
-        db.rollback()
+        if commit:
+            db.rollback()
         raise
