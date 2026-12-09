@@ -45,7 +45,7 @@ The database port is available only on `127.0.0.1:5432`; data persists in the na
 1. cd apps\api
 2. py -3.11 -m venv .venv
 3. .\.venv\Scripts\python -m pip install -r requirements.txt
-4. Run database migrations from the API directory: .\.venv\Scripts\alembic upgrade head
+4. Run database migrations from the API directory through the guarded runner: .\.venv\Scripts\python -m app.migration_runner upgrade head
 5. Run: .\.venv\Scripts\python -m uvicorn app.main:app --reload
 6. Open http://localhost:8000/health or http://localhost:8000/health/db
 7. Test: .\.venv\Scripts\python -m pytest
