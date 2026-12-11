@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.auth.models import User, UserSession
 from app.auth.service import _hash_token
+from app.competition_mutations import canonical_write
 from app.database import engine, get_db
 from app.evidence_vocabulary import REVIEW_SUPPORTED_EVIDENCE_FIELDS
 from app.main import app
@@ -35,9 +36,11 @@ from app.submissions.consent import (
     CURRENT_CONSENT_DECLARATION_VERSION,
 )
 from app.submissions.service import (
+    SubmissionStateConflictError,
     SubmissionValidationError,
     _normalize_provenance_url,
     _validate_existing_competition_sources,
+    approve_submission,
 )
 
 pytestmark = pytest.mark.integration
@@ -424,7 +427,10 @@ def test_submission_acceptance_rejects_foreign_source_and_snapshot_evidence(
     foreign_evidence = add_evidence(foreign_source, target_spec)
     target_evidence = add_evidence(target_source, target_spec)
 
-    with pytest.raises(ReviewError, match="not linked to the locked submission"):
+    with (
+        pytest.raises(ReviewError, match="not linked to the locked submission"),
+        canonical_write(db, competition.id, expected_revision=competition.revision),
+    ):
         accept_submission_evidence(
             db,
             foreign_evidence.id,
@@ -434,7 +440,10 @@ def test_submission_acceptance_rejects_foreign_source_and_snapshot_evidence(
             validated_evidence_specs={foreign_evidence.id: target_spec},
             reviewer=reviewer,
         )
-    with pytest.raises(ReviewError, match="not part of the validated submission snapshot"):
+    with (
+        pytest.raises(ReviewError, match="not part of the validated submission snapshot"),
+        canonical_write(db, competition.id, expected_revision=competition.revision),
+    ):
         accept_submission_evidence(
             db,
             target_evidence.id,
@@ -444,7 +453,10 @@ def test_submission_acceptance_rejects_foreign_source_and_snapshot_evidence(
             validated_evidence_specs={},
             reviewer=reviewer,
         )
-    with pytest.raises(ReviewError, match="outside the validated submission snapshot"):
+    with (
+        pytest.raises(ReviewError, match="outside the validated submission snapshot"),
+        canonical_write(db, competition.id, expected_revision=competition.revision),
+    ):
         accept_submission_evidence(
             db,
             target_evidence.id,
@@ -471,19 +483,17 @@ def test_approval_can_use_explicit_existing_competition_and_organizer(approval_d
     submission_id, _ = _make_under_review(client, db, categories=False)
     admin = _admin_login(client, db, "existing")
 
-    response = client.post(
-        f"/api/v1/admin/submissions/{submission_id}/approve",
-        json={
-            "existing_competition_id": existing_competition.id,
-            "existing_organizer_id": existing_organizer.id,
-        },
+    submission, approved = approve_submission(
+        db, submission_id=submission_id, reviewer=admin,
+        existing_competition_id=existing_competition.id,
+        existing_organizer_id=existing_organizer.id,
+        expected_revision=existing_competition.revision,
     )
 
-    assert response.status_code == 200, response.text
-    assert response.json()["approved_competition_id"] == existing_competition.id
+    assert submission.approved_competition_id == approved.id == existing_competition.id
     db.refresh(existing_competition)
     assert existing_competition.is_published is True
-    assert existing_competition.title == response.json()["title"]
+    assert existing_competition.title == submission.title
     link = db.get(CompetitionOrganizer, (existing_competition.id, existing_organizer.id))
     assert link is not None
     assert (
@@ -525,14 +535,13 @@ def test_multiple_submissions_can_preserve_provenance_to_same_competition(approv
             first_reviewer_id = admin.id
         else:
             second_reviewer_id = admin.id
-        response = client.post(
-            f"/api/v1/admin/submissions/{submission_id}/approve",
-            json={
-                "existing_competition_id": competition.id,
-                "existing_organizer_id": organizer.id,
-            },
+        approved_submission, approved = approve_submission(
+            db, submission_id=submission_id, reviewer=admin,
+            existing_competition_id=competition.id, existing_organizer_id=organizer.id,
+            expected_revision=competition.revision,
         )
-        assert response.status_code == 200, response.text
+        assert approved_submission.status == "approved"
+        assert approved.id == competition.id
         submission_ids.append(submission_id)
 
     sources = db.scalars(
@@ -627,15 +636,13 @@ def _create_approved_organizer_source(db, client):
     db.add_all([competition, organizer])
     db.commit()
     submission_id, _ = _make_under_review(client, db)
-    _admin_login(client, db, "provenance-first-admin")
-    response = client.post(
-        f"/api/v1/admin/submissions/{submission_id}/approve",
-        json={
-            "existing_competition_id": competition.id,
-            "existing_organizer_id": organizer.id,
-        },
+    admin = _admin_login(client, db, "provenance-first-admin")
+    submission, approved = approve_submission(
+        db, submission_id=submission_id, reviewer=admin,
+        existing_competition_id=competition.id, existing_organizer_id=organizer.id,
+        expected_revision=competition.revision,
     )
-    assert response.status_code == 200, response.text
+    assert submission.status == "approved" and approved.id == competition.id
     source = db.scalar(
         select(CompetitionSource).where(
             CompetitionSource.competition_id == competition.id
@@ -710,13 +717,12 @@ def test_existing_competition_reuse_rejects_invalid_provenance_atomically(
 
     before_counts = _counts(db)
     before_publication = competition.is_published
-    _admin_login(client, db, f"provenance-reject-{invalid_provenance}")
-    response = client.post(
-        f"/api/v1/admin/submissions/{target_submission_id}/approve",
-        json={"existing_competition_id": competition.id},
-    )
-
-    assert response.status_code == 422, response.text
+    admin = _admin_login(client, db, f"provenance-reject-{invalid_provenance}")
+    with pytest.raises(SubmissionValidationError):
+        approve_submission(
+            db, submission_id=target_submission_id, reviewer=admin,
+            existing_competition_id=competition.id, expected_revision=competition.revision,
+        )
     assert db.get(OrganizerSubmission, target_submission_id).status == "under_review"
     db.refresh(competition)
     assert competition.is_published is before_publication
@@ -740,13 +746,12 @@ def test_kaggle_style_source_cannot_be_republished_by_submission_approval(
     submission_id, _ = _make_under_review(client, db)
     before_counts = _counts(db)
 
-    _admin_login(client, db, "kaggle-provenance-admin")
-    response = client.post(
-        f"/api/v1/admin/submissions/{submission_id}/approve",
-        json={"existing_competition_id": competition.id},
-    )
-
-    assert response.status_code == 422, response.text
+    admin = _admin_login(client, db, "kaggle-provenance-admin")
+    with pytest.raises(SubmissionValidationError, match="non-organizer source provenance"):
+        approve_submission(
+            db, submission_id=submission_id, reviewer=admin,
+            existing_competition_id=competition.id, expected_revision=competition.revision,
+        )
     assert db.get(OrganizerSubmission, submission_id).status == "under_review"
     db.refresh(competition)
     assert competition.is_published is False
@@ -765,16 +770,21 @@ def test_approval_rejects_invalid_status_competition_and_organizer(approval_db, 
     submission_id, _ = _make_under_review(
         client, db, email=f"invalid-ref-owner-{uuid4().hex}@example.org"
     )
-    _admin_login(client, db, "invalid-ref-admin")
-    for selection in (
-        {"existing_competition_id": 999999999},
-        {"existing_organizer_id": 999999999},
-    ):
-        before = _counts(db)
-        response = client.post(f"/api/v1/admin/submissions/{submission_id}/approve", json=selection)
-        assert response.status_code == 422
-        assert _counts(db) == before
-        assert db.get(OrganizerSubmission, submission_id).status == "under_review"
+    admin = _admin_login(client, db, "invalid-ref-admin")
+    before = _counts(db)
+    with pytest.raises(SubmissionStateConflictError, match="competition was not found"):
+        approve_submission(
+            db, submission_id=submission_id, reviewer=admin,
+            existing_competition_id=999999999, expected_revision=0,
+        )
+    assert _counts(db) == before
+    response = client.post(
+        f"/api/v1/admin/submissions/{submission_id}/approve",
+        json={"existing_organizer_id": 999999999},
+    )
+    assert response.status_code == 422
+    assert _counts(db) == before
+    assert db.get(OrganizerSubmission, submission_id).status == "under_review"
 
 
 def test_approval_endpoint_requires_admin(approval_db, client):
@@ -897,8 +907,8 @@ def test_approval_failures_roll_back_competition_source_and_evidence(
     elif failure_point == "publication":
         original_publish = service._publish_approved_competition
 
-        def publish_then_fail(session, competition):
-            original_publish(session, competition)
+        def publish_then_fail(session, competition, reviewer):
+            original_publish(session, competition, reviewer)
             session.flush()
             raise RuntimeError("simulated post-publication failure")
 
@@ -1060,3 +1070,21 @@ def test_concurrent_approval_attempts_publish_once_and_record_one_event(monkeypa
             db.execute(delete(UserSession).where(UserSession.user_id.in_([admin_id, submitter_id])))
             db.execute(delete(User).where(User.id.in_([admin_id, submitter_id])))
             db.commit()
+
+
+def test_existing_approval_endpoint_without_revision_fails_closed(approval_db, client):
+    db = approval_db
+    competition = Competition(is_published=False)
+    db.add(competition)
+    db.commit()
+    submission_id, _ = _make_under_review(client, db)
+    _admin_login(client, db, "missing-revision")
+    before = _counts(db)
+    response = client.post(
+        f"/api/v1/admin/submissions/{submission_id}/approve",
+        json={"existing_competition_id": competition.id},
+    )
+    assert response.status_code == 422
+    assert "expected_revision" in str(response.json()["detail"])
+    assert _counts(db) == before
+    assert db.get(OrganizerSubmission, submission_id).status == "under_review"

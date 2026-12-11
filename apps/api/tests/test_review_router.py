@@ -1,19 +1,37 @@
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from sqlalchemy.orm import Session
 
 from app.auth.dependencies import get_current_user
 from app.auth.models import User
 from app.database import get_db
 from app.discovery.registry import RegistryError
 from app.main import app
+from app.models import FieldEvidence
 from app.review import router as review_router
 from app.review import service as review_service
 from app.review.service import ReviewError
+
+
+def test_accept_endpoint_without_revision_fails_closed(admin_api_client):
+    client, _ = admin_api_client
+    session = MagicMock(spec=Session)
+    session.new = session.dirty = session.deleted = set()
+    session.info = {}
+    session.get.return_value = FieldEvidence(id=12, competition_id=5)
+    app.dependency_overrides[get_db] = lambda: session
+    # Use the actual service, not a stubbed acceptance result. No SQL is executed.
+    response = client.post("/api/v1/admin/evidence/12/accept")
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["type"] == "missing"
+    session.scalar.assert_not_called()
+    session.flush.assert_not_called()
 
 
 @pytest.fixture
@@ -210,7 +228,9 @@ def test_review_mutations_use_authenticated_reviewer_not_request_data(
         reviewed_at=datetime(2026, 1, 2, tzinfo=UTC),
     )
 
-    def mutate(session, evidence_id, *, reviewer):
+    def mutate(session, evidence_id, *, reviewer, expected_revision=None):
+        if action == "accept":
+            assert expected_revision == 3
         received.update(session=session, evidence_id=evidence_id, reviewer=reviewer)
         return evidence
 
@@ -218,7 +238,7 @@ def test_review_mutations_use_authenticated_reviewer_not_request_data(
 
     response = client.post(
         f"/api/v1/admin/evidence/12/{action}",
-        json={"reviewer_id": str(uuid4())},
+        json={"reviewer_id": str(uuid4()), "expected_revision": 3},
     )
 
     assert response.status_code == 200
@@ -246,7 +266,7 @@ def test_review_mutations_map_service_errors(
 
     monkeypatch.setattr(review_router, f"{action}_evidence", fail)
 
-    response = client.post(f"/api/v1/admin/evidence/12/{action}")
+    response = client.post(f"/api/v1/admin/evidence/12/{action}", json={"expected_revision": 3})
 
     assert response.status_code == status_code
     assert response.json()["detail"] == error
@@ -273,7 +293,7 @@ def test_registry_errors_map_to_server_or_authorization_status(
 
     monkeypatch.setattr(review_router, "accept_evidence", fail)
 
-    response = client.post("/api/v1/admin/evidence/12/accept")
+    response = client.post("/api/v1/admin/evidence/12/accept", json={"expected_revision": 3})
 
     assert response.status_code == status_code
     if status_code == 503:

@@ -210,6 +210,7 @@ def approve(
                 payload.existing_competition_id if payload is not None else None
             ),
             existing_organizer_id=(payload.existing_organizer_id if payload is not None else None),
+            expected_revision=(payload.expected_revision if payload is not None else None),
         )
         submission = db.scalar(_admin_query().where(OrganizerSubmission.id == submission_id))
         assert submission is not None

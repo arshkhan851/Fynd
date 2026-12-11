@@ -19,10 +19,17 @@ from app.models import (  # noqa: E402
     EvidenceReviewEvent,
     FieldEvidence,
 )
-from app.review import ReviewError, accept_evidence, reject_evidence  # noqa: E402
+from app.review import ReviewError, reject_evidence  # noqa: E402
+from app.review import accept_evidence as _accept_evidence  # noqa: E402
 from app.review import service as review_service  # noqa: E402
 
 pytestmark = pytest.mark.integration
+
+
+def accept_evidence(session, evidence_id, **kwargs):
+    """Supply the observed revision explicitly for these service regression scenarios."""
+    competition = session.get(Competition, session.get(FieldEvidence, evidence_id).competition_id)
+    return _accept_evidence(session, evidence_id, expected_revision=competition.revision, **kwargs)
 
 
 @pytest.fixture(scope="module")

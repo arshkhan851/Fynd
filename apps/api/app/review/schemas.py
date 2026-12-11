@@ -3,7 +3,7 @@ from decimal import Decimal
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class PendingEvidenceItem(BaseModel):
@@ -64,3 +64,7 @@ class EvidenceMutationResponse(BaseModel):
     field_key: str
     review_state: Literal["selected", "rejected"]
     reviewed_at: datetime | None
+
+
+class EvidenceAcceptanceRequest(BaseModel):
+    expected_revision: int = Field(strict=True, ge=0, lt=2**63 - 1)

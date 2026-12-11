@@ -6,11 +6,12 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.auth.dependencies import get_current_user
 from app.auth.models import User
-from app.competition_visibility import public_competition_visibility_predicate
+from app.competition_trust import trust
+from app.competition_visibility import available_details, public_competition_visibility_predicate
 from app.database import get_db
 from app.models import Competition, SavedCompetition
 from app.saved_opportunities.schemas import (
@@ -40,10 +41,7 @@ def list_saved_opportunities(
     limit: Annotated[int, Query(ge=1, le=50)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> SavedOpportunityListResponse:
-    filters = (
-        SavedCompetition.user_id == current_user.id,
-        public_competition_visibility_predicate(),
-    )
+    filters = (SavedCompetition.user_id == current_user.id,)
     try:
         total = (
             db.scalar(
@@ -58,6 +56,7 @@ def list_saved_opportunities(
             select(SavedCompetition, Competition)
             .join(Competition, Competition.id == SavedCompetition.competition_id)
             .where(*filters)
+            .options(selectinload(Competition.sources))
             .order_by(SavedCompetition.created_at.desc(), Competition.id.desc())
             .limit(limit)
             .offset(offset)
@@ -67,13 +66,24 @@ def list_saved_opportunities(
     return SavedOpportunityListResponse(
         items=[
             SavedOpportunityItem(
+                **trust(competition, competition.sources),
                 competition_id=competition.id,
-                title=competition.title,
-                format=competition.format,
-                event_starts_on=competition.event_starts_on,
-                event_starts_at=competition.event_starts_at,
-                registration_deadline_on=competition.registration_deadline_on,
-                registration_deadline_at=competition.registration_deadline_at,
+                title=competition.title
+                if available_details(competition)
+                else "Unavailable opportunity",
+                format=competition.format if available_details(competition) else None,
+                event_starts_on=competition.event_starts_on
+                if available_details(competition)
+                else None,
+                event_starts_at=competition.event_starts_at
+                if available_details(competition)
+                else None,
+                registration_deadline_on=competition.registration_deadline_on
+                if available_details(competition)
+                else None,
+                registration_deadline_at=competition.registration_deadline_at
+                if available_details(competition)
+                else None,
                 saved_at=saved.created_at,
             )
             for saved, competition in rows
@@ -122,9 +132,7 @@ def save_opportunity(
     return SavedOpportunityMutationResponse(competition_id=competition_id, saved=True)
 
 
-@router.delete(
-    "/{competition_id}", response_model=SavedOpportunityMutationResponse
-)
+@router.delete("/{competition_id}", response_model=SavedOpportunityMutationResponse)
 def remove_saved_opportunity(
     competition_id: Annotated[int, Path(ge=1, le=9_223_372_036_854_775_807)],
     db: Annotated[Session, Depends(get_db)],

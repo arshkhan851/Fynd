@@ -6,7 +6,7 @@ from enum import StrEnum
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class ConsentAcceptance(BaseModel):
@@ -109,6 +109,15 @@ class ApproveSubmissionRequest(BaseModel):
 
     existing_competition_id: int | None = Field(default=None, strict=True, gt=0)
     existing_organizer_id: int | None = Field(default=None, strict=True, gt=0)
+    expected_revision: int | None = Field(default=None, strict=True, ge=0, lt=2**63 - 1)
+
+    @model_validator(mode="after")
+    def explicit_revision(self):
+        if (self.existing_competition_id is None) != (self.expected_revision is None):
+            raise ValueError(
+                "existing competition requires expected_revision; new competition must omit it"
+            )
+        return self
 
 
 class AdminReviewEventResponse(BaseModel):

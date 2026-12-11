@@ -9,6 +9,7 @@ from app.database import get_db
 from app.discovery.registry import RegistryError
 from app.models import FieldEvidence
 from app.review.schemas import (
+    EvidenceAcceptanceRequest,
     EvidenceDetailResponse,
     EvidenceMutationResponse,
     PendingEvidenceResponse,
@@ -28,7 +29,7 @@ def _review_error(exc: ReviewError) -> HTTPException:
     message = str(exc)
     if "was not found" in message or "no longer exists" in message:
         return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=message)
-    if "is already" in message:
+    if "is already" in message or "revision" in message:
         return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=message)
     if isinstance(exc.__cause__, RegistryError):
         if "not registered" in message.lower() or "internal_review refused:" in message.lower():
@@ -88,12 +89,15 @@ def get_admin_evidence(
 
 @router.post("/{evidence_id}/accept", response_model=EvidenceMutationResponse)
 def accept_admin_evidence(
+    payload: EvidenceAcceptanceRequest,
     evidence_id: Annotated[int, Path(ge=1, le=9_223_372_036_854_775_807)],
     db: Annotated[Session, Depends(get_db)],
     admin: Annotated[User, Depends(require_admin)],
 ) -> EvidenceMutationResponse:
     try:
-        evidence = accept_evidence(db, evidence_id, reviewer=admin)
+        evidence = accept_evidence(
+            db, evidence_id, reviewer=admin, expected_revision=payload.expected_revision
+        )
     except ReviewError as exc:
         raise _review_error(exc) from exc
     return _mutation_response(evidence)

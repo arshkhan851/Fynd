@@ -2,8 +2,10 @@ from datetime import date, datetime
 
 from pydantic import BaseModel, ConfigDict
 
+from app.competition_trust import CompetitionTrust
 
-class SavedOpportunityItem(BaseModel):
+
+class SavedOpportunityItem(CompetitionTrust):
     model_config = ConfigDict(from_attributes=True)
 
     competition_id: int

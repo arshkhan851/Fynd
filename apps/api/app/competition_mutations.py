@@ -44,10 +44,14 @@ def _pending_canonical(session: Session) -> set:
         state = inspect(value)
         if isinstance(value, Competition):
             attributes = [column.key for column in state.mapper.column_attrs] + [
-                "category_links", "organizer_links", "topic_links", "prizes"
+                "category_links",
+                "organizer_links",
+                "topic_links",
+                "prizes",
             ]
             canonical = (
-                value in session.new or value in session.deleted
+                value in session.new
+                or value in session.deleted
                 or any(state.attrs[key].history.has_changes() for key in attributes)
             )
         elif isinstance(value, _CANONICAL_LINKS):
@@ -61,9 +65,12 @@ def _pending_canonical(session: Session) -> set:
         elif isinstance(value, FieldEvidence):
             history = state.attrs.review_state.history
             canonical = "selected" in (
-                *history.added, *history.deleted, state.dict.get("review_state")
+                *history.added,
+                *history.deleted,
+                state.dict.get("review_state"),
             ) or (
-                state.persistent and (
+                state.persistent
+                and (
                     "review_state" not in state.dict
                     or (bool(history.added) and not history.deleted)
                 )
@@ -84,29 +91,38 @@ def _end_rejected_transaction(session, previous_transaction):
 def _refuse_unresolved_flush(session, _flush_context, _instances):
     active = _active.get()
     initial = _initial_insert.get()
-    if (not session.info.get(_BLOCKED)
-            and (active is None or active[0] is not session)
-            and (initial is None or initial[0] is not session)):
+    if (
+        not session.info.get(_BLOCKED)
+        and (active is None or active[0] is not session)
+        and (initial is None or initial[0] is not session)
+    ):
         return
     pending = _pending_canonical(session)
     if initial is not None and initial[0] is session:
         _, value, fields, savepoint = initial
         state = inspect(value)
-        if (session.get_nested_transaction() is savepoint
-                and value in session.new and value not in session.deleted
-                and object_session(value) is session
-                and all(state.dict.get(key) == expected
-                        and type(state.dict.get(key)) is type(expected)
-                        for key, expected in fields.items())
-                and all(not attr.history.has_changes() or (
-                    key in fields and state.dict.get(key) == fields[key]
-                ) for key, attr in state.attrs.items())):
+        if (
+            session.get_nested_transaction() is savepoint
+            and value in session.new
+            and value not in session.deleted
+            and object_session(value) is session
+            and all(
+                state.dict.get(key) == expected and type(state.dict.get(key)) is type(expected)
+                for key, expected in fields.items()
+            )
+            and all(
+                not attr.history.has_changes()
+                or (key in fields and state.dict.get(key) == fields[key])
+                for key, attr in state.attrs.items()
+            )
+        ):
             pending.discard(value)
     active = _active.get()
     if active is not None and active[0] is session:
         require_canonical_write(active[1], session)
         pending = {
-            v for v in pending
+            v
+            for v in pending
             if (_approved.get() or {}).get(v, (None, {}))[0] != _fingerprint(session, v)
         }
     if pending:
@@ -115,13 +131,17 @@ def _refuse_unresolved_flush(session, _flush_context, _instances):
         )
 
 
-
 def _fingerprint(session, value):
     state = inspect(value)
-    return (value in session.new, value in session.deleted, tuple(
-        (key, repr(attr.history.added), repr(attr.history.deleted))
-        for key, attr in state.attrs.items() if attr.history.has_changes()
-    ))
+    return (
+        value in session.new,
+        value in session.deleted,
+        tuple(
+            (key, repr(attr.history.added), repr(attr.history.deleted))
+            for key, attr in state.attrs.items()
+            if attr.history.has_changes()
+        ),
+    )
 
 
 def write_canonical_fields(value, fields, *, session=None, insert=False, delete=False):
@@ -157,9 +177,10 @@ def write_canonical_fields(value, fields, *, session=None, insert=False, delete=
             setattr(value, name, intended)
         if insert:
             db.add(value)
-    if any(attr.history.has_changes() and (
-        key not in expected or state.dict.get(key) != expected[key]
-    ) for key, attr in state.attrs.items()):
+    if any(
+        attr.history.has_changes() and (key not in expected or state.dict.get(key) != expected[key])
+        for key, attr in state.attrs.items()
+    ):
         raise CanonicalMutationError("unexpected canonical field change")
     _approved.get()[value] = (_fingerprint(db, value), expected.copy())
     _refuse_unresolved_flush(db, None, None)
@@ -204,8 +225,9 @@ def add_organizer_link(session, competition, organizer_id):
 
 
 def publish_competition(session, competition):
-    write_canonical_fields(competition, dict(publication_state="published", is_published=True),
-                           session=session)
+    write_canonical_fields(
+        competition, dict(publication_state="published", is_published=True), session=session
+    )
 
 
 def guard_canonical_entry(session: Session) -> None:
@@ -249,7 +271,13 @@ def locked_competition(session: Session, competition_id: int) -> Competition:
 
 
 @contextmanager
-def canonical_write(session: Session, competition_id: int, *, expected_revision: int):
+def canonical_write(
+    session: Session,
+    competition_id: int,
+    *,
+    expected_revision: int,
+    lifecycle_action: str | None = None,
+):
     if _active.get() is not None or _initial_insert.get() is not None:
         raise CanonicalMutationError("nested canonical operations are not allowed")
     guard_canonical_entry(session)
@@ -278,9 +306,23 @@ def canonical_write(session: Session, competition_id: int, *, expected_revision:
             require_canonical_write(competition, session)
             if competition.revision != expected_revision:
                 raise CanonicalMutationError("revision may only be changed by the write context")
-            # Phase 3C-1 exposes initial publication only. Lifecycle approval comes later.
-            if original_state in {"cancelled", "removed"} and (
-                competition.publication_state != original_state
+            permitted = {
+                "cancel": ({"published"}, "cancelled"),
+                "remove": ({"published", "cancelled"}, "removed"),
+                "restore": ({"cancelled", "removed"}, "published"),
+            }
+            if lifecycle_action in permitted:
+                origins, destination = permitted[lifecycle_action]
+                if original_state not in origins or competition.publication_state != destination:
+                    raise CanonicalMutationError("invalid lifecycle transition")
+            elif lifecycle_action == "correct":
+                if competition.publication_state != original_state:
+                    raise CanonicalMutationError("correction cannot change publication state")
+            elif lifecycle_action is not None:
+                raise CanonicalMutationError("unknown lifecycle operation")
+            elif (
+                original_state in {"cancelled", "removed"}
+                and competition.publication_state != original_state
             ):
                 raise CanonicalMutationError("restoration requires lifecycle approval")
             if competition.is_published is not (
@@ -288,8 +330,9 @@ def canonical_write(session: Session, competition_id: int, *, expected_revision:
             ):
                 raise CanonicalMutationError("publication state and compatibility flag disagree")
             _refuse_unresolved_flush(session, None, None)
-            write_canonical_fields(competition, {"revision": expected_revision + 1},
-                                   session=session)
+            write_canonical_fields(
+                competition, {"revision": expected_revision + 1}, session=session
+            )
             session.flush()
         finally:
             _approved.reset(approved_token)

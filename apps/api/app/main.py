@@ -10,6 +10,8 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.auth.router import router as auth_router
+from app.competition_changes.router import router as changes_router
+from app.competition_trust import CompetitionTrust, trust
 from app.competition_visibility import public_competition_visibility_predicate
 from app.database import check_database_connectivity, get_db
 from app.models import (
@@ -26,6 +28,7 @@ from app.submissions.router import router as submissions_router
 
 app = FastAPI(title=os.getenv("APP_NAME", "api"))
 app.include_router(auth_router, prefix="/api/v1")
+app.include_router(changes_router, prefix="/api/v1")
 app.include_router(submissions_router, prefix="/api/v1")
 app.include_router(saved_opportunities_router, prefix="/api/v1")
 app.include_router(admin_evidence_review_router, prefix="/api/v1")
@@ -47,7 +50,7 @@ app.add_middleware(
 )
 
 
-class CompetitionListItem(BaseModel):
+class CompetitionListItem(CompetitionTrust):
     id: int
     title: str
     format: str | None
@@ -99,7 +102,7 @@ class PublicSource(BaseModel):
     publisher_homepage_url: str | None
 
 
-class CompetitionDetailResponse(BaseModel):
+class CompetitionDetailResponse(CompetitionTrust):
     id: int
     title: str
     description: str | None
@@ -176,24 +179,22 @@ def list_competitions(
             )
         )
     try:
-        total = session.scalar(
-            select(func.count()).select_from(Competition).where(*filters)
-        )
+        total = session.scalar(select(func.count()).select_from(Competition).where(*filters))
         competitions = session.scalars(
             select(Competition)
             .where(*filters)
+            .options(selectinload(Competition.sources))
             .order_by(Competition.discovered_at.desc(), Competition.id.desc())
             .limit(limit)
             .offset(offset)
         ).all()
     except Exception:
-        raise HTTPException(
-            status_code=503, detail={"status": "unavailable"}
-        ) from None
+        raise HTTPException(status_code=503, detail={"status": "unavailable"}) from None
 
     return CompetitionListResponse(
         items=[
             CompetitionListItem(
+                **trust(competition, competition.sources),
                 id=competition.id,
                 title=competition.title,
                 format=competition.format,
@@ -256,15 +257,11 @@ def get_competition(
         select(Competition)
         .where(
             Competition.id == competition_id,
-            public_competition_visibility_predicate(),
+            public_competition_visibility_predicate(detail=True),
         )
         .options(
-            selectinload(Competition.category_links).selectinload(
-                CompetitionCategory.category
-            ),
-            selectinload(Competition.organizer_links).selectinload(
-                CompetitionOrganizer.organizer
-            ),
+            selectinload(Competition.category_links).selectinload(CompetitionCategory.category),
+            selectinload(Competition.organizer_links).selectinload(CompetitionOrganizer.organizer),
             selectinload(Competition.prizes),
             selectinload(Competition.sources).selectinload(CompetitionSource.publisher),
         )
@@ -272,14 +269,13 @@ def get_competition(
     try:
         competition = session.scalars(statement).one_or_none()
     except Exception:
-        raise HTTPException(
-            status_code=503, detail={"status": "unavailable"}
-        ) from None
+        raise HTTPException(status_code=503, detail={"status": "unavailable"}) from None
 
     if competition is None:
         raise HTTPException(status_code=404, detail="Competition not found")
 
     return CompetitionDetailResponse(
+        **trust(competition, competition.sources),
         id=competition.id,
         title=competition.title,
         description=competition.description,
@@ -295,7 +291,6 @@ def get_competition(
         event_starts_at=competition.event_starts_at,
         event_ends_on=competition.event_ends_on,
         event_ends_at=competition.event_ends_at,
-        event_timezone=competition.event_timezone,
         categories=[
             PublicCategory(
                 name=link.category.name,
@@ -335,9 +330,7 @@ def get_competition(
                 source_url=source_url,
                 publisher_name=source.publisher.name if source.publisher else None,
                 publisher_homepage_url=(
-                    _safe_public_url(source.publisher.homepage_url)
-                    if source.publisher
-                    else None
+                    _safe_public_url(source.publisher.homepage_url) if source.publisher else None
                 ),
             )
             for source in sorted(

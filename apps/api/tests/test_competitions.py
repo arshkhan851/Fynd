@@ -115,6 +115,12 @@ def test_competitions_only_returns_canonical_titles_and_is_ordered(db_session, c
         "event_starts_at",
         "registration_deadline_on",
         "registration_deadline_at",
+        "publication_state",
+        "availability",
+        "deadline_precision",
+        "event_timezone",
+        "verification_status",
+        "last_verified_at",
     }
 
 

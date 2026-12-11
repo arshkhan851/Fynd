@@ -28,9 +28,24 @@ from app.auth.models import User
 from app.database import Base
 
 
+def _initial_publication_state(context):
+    """Keep existing ORM inserts specifying only is_published compatible."""
+    published = context.get_current_parameters().get("is_published") is True
+    return "published" if published else "unpublished"
+
+
 class Competition(Base):
     __tablename__ = "competitions"
     __table_args__ = (
+        CheckConstraint("revision >= 0", name="ck_competitions_revision"),
+        CheckConstraint(
+            "publication_state IN ('unpublished', 'published', 'cancelled', 'removed')",
+            name="ck_competitions_publication_state",
+        ),
+        CheckConstraint(
+            "is_published = (publication_state IN ('published', 'cancelled'))",
+            name="ck_competitions_publication_compatibility",
+        ),
         CheckConstraint(
             "format IS NULL OR format IN ('online', 'offline', 'hybrid')",
             name="ck_competitions_format",
@@ -75,6 +90,16 @@ class Competition(Base):
     )
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    publication_state: Mapped[str] = mapped_column(
+        String(16), nullable=False, default=_initial_publication_state,
+        server_default="unpublished"
+    )
+    revision: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    change_requests: Mapped[list[CompetitionChangeRequest]] = relationship(
+        back_populates="competition", passive_deletes=True
+    )
     title: Mapped[str | None] = mapped_column(Text)
     is_published: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
@@ -854,3 +879,148 @@ class DuplicateCandidate(Base):
     )
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     review_note: Mapped[str | None] = mapped_column(Text)
+
+
+class CompetitionChangeRequest(Base):
+    """Immutable proposed changes; requester identity is supplied by authenticated services."""
+
+    __tablename__ = "competition_change_requests"
+    __table_args__ = (
+        UniqueConstraint("id", "competition_id", name="uq_change_request_competition"),
+        CheckConstraint("schema_version = 1", name="ck_change_request_version"),
+        CheckConstraint("base_revision >= 0", name="ck_change_request_revision"),
+        CheckConstraint(
+            "action IN ('correct', 'cancel', 'remove', 'restore')",
+            name="ck_change_request_action",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'under_review', 'withdrawn', 'rejected', 'applied')",
+            name="ck_change_request_status",
+        ),
+        CheckConstraint(
+            "requester_kind IN ('owner', 'admin')", name="ck_change_request_requester_kind"
+        ),
+        CheckConstraint(
+            "(requester_kind = 'admin' AND originating_submission_id IS NULL "
+            "AND consent_snapshot IS NULL) OR (requester_kind = 'owner' "
+            "AND originating_submission_id IS NOT NULL AND "
+            "(action IN ('cancel', 'remove') OR consent_snapshot IS NOT NULL))",
+            name="ck_change_request_origin",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(changes) = 'object' AND octet_length(changes::text) <= 65536",
+            name="ck_change_request_changes",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(base_values) = 'object' AND octet_length(base_values::text) <= 65536",
+            name="ck_change_request_base_values",
+        ),
+        CheckConstraint(
+            "consent_snapshot IS NULL OR jsonb_typeof(consent_snapshot) = 'object'",
+            name="ck_change_request_consent",
+        ),
+        CheckConstraint(
+            "length(trim(reason)) BETWEEN 1 AND 2000", name="ck_change_request_reason"
+        ),
+        Index("ix_change_requests_queue", "status", "created_at"),
+        Index("ix_change_requests_competition", "competition_id", "created_at"),
+        Index("ix_change_requests_requester", "requester_user_id", "created_at"),
+    )
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    competition_id: Mapped[int] = mapped_column(
+        ForeignKey("competitions.id", ondelete="RESTRICT"), nullable=False
+    )
+    requester_user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    requester_kind: Mapped[str] = mapped_column(String(8), nullable=False)
+    originating_submission_id: Mapped[int | None] = mapped_column(
+        ForeignKey("organizer_submissions.id", ondelete="RESTRICT")
+    )
+    schema_version: Mapped[int] = mapped_column(nullable=False, default=1, server_default="1")
+    action: Mapped[str] = mapped_column(String(8), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="pending", server_default="pending"
+    )
+    base_revision: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    # Server-captured canonical snapshot enables truthful base/current/proposed comparisons.
+    base_values: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    changes: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    consent_snapshot: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    competition: Mapped[Competition] = relationship(back_populates="change_requests")
+    requester: Mapped[User] = relationship()
+    originating_submission: Mapped[OrganizerSubmission | None] = relationship()
+    events: Mapped[list[CompetitionChangeEvent]] = relationship(
+        back_populates="request", passive_deletes=True
+    )
+
+
+class CompetitionChangeEvent(Base):
+    """Append-only service audit. Retention/deletion requires a separate explicit policy."""
+
+    __tablename__ = "competition_change_events"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["request_id", "competition_id"],
+            ["competition_change_requests.id", "competition_change_requests.competition_id"],
+            ondelete="RESTRICT", name="fk_change_event_request_competition",
+        ),
+        CheckConstraint(
+            "(previous_status IS NULL AND new_status = 'pending') OR "
+            "(previous_status IS NOT NULL AND previous_status = 'pending' "
+            "AND new_status IN ('under_review', 'withdrawn')) OR "
+            "(previous_status IS NOT NULL AND previous_status = 'under_review' AND new_status IN "
+            "('withdrawn', 'rejected', 'applied'))",
+            name="ck_change_event_transition",
+        ),
+        CheckConstraint(
+            "actor_kind IN ('owner', 'admin') AND "
+            "(new_status IN ('pending', 'withdrawn') OR actor_kind = 'admin')",
+            name="ck_change_event_actor",
+        ),
+        CheckConstraint(
+            "(new_status = 'applied' AND before_revision IS NOT NULL "
+            "AND after_revision IS NOT NULL AND before_revision >= 0 "
+            "AND after_revision = before_revision + 1 "
+            "AND before_values IS NOT NULL AND after_values IS NOT NULL) OR "
+            "(new_status <> 'applied' AND before_revision IS NULL AND after_revision IS NULL "
+            "AND before_values IS NULL AND after_values IS NULL)",
+            name="ck_change_event_revisions",
+        ),
+        CheckConstraint(
+            "length(trim(reason)) BETWEEN 1 AND 2000", name="ck_change_event_reason"
+        ),
+        CheckConstraint(
+            "before_values IS NULL OR (jsonb_typeof(before_values) = 'object' "
+            "AND jsonb_typeof(after_values) = 'object')",
+            name="ck_change_event_snapshots",
+        ),
+        Index("ix_change_events_request", "request_id", "created_at"),
+        Index("uq_change_events_applied_request", "request_id", unique=True,
+              postgresql_where=text("new_status = 'applied'")),
+        Index("uq_change_events_applied_revision", "competition_id", "after_revision", unique=True,
+              postgresql_where=text("new_status = 'applied'")),
+    )
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    request_id: Mapped[uuid.UUID] = mapped_column(nullable=False)
+    competition_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    actor_user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    actor_kind: Mapped[str] = mapped_column(String(8), nullable=False)
+    previous_status: Mapped[str | None] = mapped_column(String(16))
+    new_status: Mapped[str] = mapped_column(String(16), nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    before_revision: Mapped[int | None] = mapped_column(BigInteger)
+    after_revision: Mapped[int | None] = mapped_column(BigInteger)
+    before_values: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+    after_values: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    request: Mapped[CompetitionChangeRequest] = relationship(back_populates="events")
+    actor: Mapped[User] = relationship()

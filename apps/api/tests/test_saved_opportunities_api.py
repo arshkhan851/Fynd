@@ -187,6 +187,12 @@ def test_users_can_save_same_competition_without_exposing_each_others_data(
         "registration_deadline_on",
         "registration_deadline_at",
         "saved_at",
+        "publication_state",
+        "availability",
+        "deadline_precision",
+        "event_timezone",
+        "verification_status",
+        "last_verified_at",
     }
     for item in (*user_a_response["items"], *user_b_response["items"]):
         assert set(item) == expected_item_fields
@@ -227,7 +233,7 @@ def test_saving_nonexistent_or_ineligible_competitions_returns_404(
     assert _saved_count(db, user.id) == 0
 
 
-def test_unpublishing_hides_saved_competition_without_deleting_bookmark(
+def test_unpublishing_retains_unavailable_bookmark(
     saved_opportunities_db, client
 ):
     db = saved_opportunities_db
@@ -236,15 +242,17 @@ def test_unpublishing_hides_saved_competition_without_deleting_bookmark(
     assert client.put(f"/api/v1/saved-opportunities/{competition.id}").status_code == 200
 
     competition.is_published = False
+    competition.publication_state = "unpublished"
     db.flush()
     result = client.get("/api/v1/saved-opportunities").json()
 
-    assert result["items"] == []
-    assert result["total"] == 0
+    assert result["items"][0]["availability"] == "unavailable"
+    assert result["items"][0]["title"] == "Unavailable opportunity"
+    assert result["total"] == 1
     assert _saved_count(db, user.id) == 1
 
 
-def test_saved_list_uses_published_and_titled_visibility_rule(saved_opportunities_db, client):
+def test_saved_list_retains_unavailable_entries(saved_opportunities_db, client):
     db = saved_opportunities_db
     user = _login(client, db, email=f"saved-visibility-{uuid4().hex}@example.org")
     visible = _public_competition(db, title="Visible saved event")
@@ -255,16 +263,17 @@ def test_saved_list_uses_published_and_titled_visibility_rule(saved_opportunitie
         assert client.put(f"/api/v1/saved-opportunities/{competition.id}").status_code == 200
 
     unpublished.is_published = False
+    unpublished.publication_state = "unpublished"
     untitled.title = None
     db.flush()
 
     response = client.get("/api/v1/saved-opportunities?limit=1&offset=0")
 
     assert response.status_code == 200
-    assert response.json()["total"] == 1
+    assert response.json()["total"] == 3
     assert response.json()["limit"] == 1
     assert response.json()["offset"] == 0
-    assert [item["competition_id"] for item in response.json()["items"]] == [visible.id]
+    assert response.json()["items"][0]["availability"] == "unavailable"
     assert _saved_count(db, user.id) == 3
 
 

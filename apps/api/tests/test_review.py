@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 guard_isolated_postgres_integration_tests()
 
 from app.auth.models import User  # noqa: E402
+from app.competition_mutations import canonical_write  # noqa: E402
 from app.database import engine  # noqa: E402
 from app.evidence_vocabulary import REVIEW_SUPPORTED_EVIDENCE_FIELDS  # noqa: E402
 from app.models import (  # noqa: E402
@@ -42,7 +43,10 @@ pytestmark = pytest.mark.integration
 def accept_evidence(session, evidence_id, *, commit=True, reviewer=None):
     reviewer = reviewer or session.info["reviewer"]
     return _accept_evidence(
-        session, evidence_id, reviewer=reviewer, commit=commit
+        session, evidence_id, reviewer=reviewer, commit=commit,
+        expected_revision=session.get(
+            Competition, session.get(FieldEvidence, evidence_id).competition_id
+        ).revision,
     )
 
 
@@ -276,7 +280,9 @@ def test_scalar_evidence_rejects_non_empty_key_without_changing_value_or_selecti
     # PostgreSQL rejects this malformed historical shape on insert, so exercise
     # the shared pre-mutation acceptance helper directly without mocking session
     # lookup behavior.
-    with pytest.raises(ReviewError, match="must have an empty field_key"):
+    with pytest.raises(ReviewError, match="must have an empty field_key"), canonical_write(
+        db_session, competition.id, expected_revision=competition.revision
+    ):
         review_service._apply_accepted_evidence(
             db_session, candidate, competition, db_session.info["reviewer"]
         )
@@ -653,7 +659,10 @@ def test_unassigning_category_removes_link_and_supersedes_approval(db_session):
     accept_evidence(db_session, proposal.id)
     reviewer = db_session.info["reviewer"]
 
-    unassign_category(db_session, competition.id, category.slug, reviewer=reviewer)
+    unassign_category(
+        db_session, competition.id, category.slug, reviewer=reviewer,
+        expected_revision=competition.revision,
+    )
 
     db_session.refresh(proposal)
     assert db_session.get(CompetitionCategory, (competition.id, category.id)) is None
@@ -677,7 +686,10 @@ def test_unassigning_category_removes_link_and_supersedes_approval(db_session):
         (proposal.id, reviewer.id, "superseded", "selected", "superseded"),
     ]
     with pytest.raises(ReviewError, match="is not assigned"):
-        unassign_category(db_session, competition.id, category.slug, reviewer=reviewer)
+        unassign_category(
+            db_session, competition.id, category.slug, reviewer=reviewer,
+            expected_revision=competition.revision,
+        )
     assert db_session.scalar(
         select(func.count())
         .select_from(EvidenceReviewEvent)
@@ -707,6 +719,7 @@ def test_unassign_category_requires_active_persisted_reviewer(db_session, review
             competition.id,
             category.slug,
             reviewer=supplied_reviewer,
+            expected_revision=competition.revision,
         )
 
     db_session.refresh(proposal)
@@ -738,6 +751,7 @@ def test_failed_category_unassignment_preserves_link_state_and_audit(db_session)
             competition.id,
             unassigned_category.slug,
             reviewer=reviewer,
+            expected_revision=competition.revision,
         )
 
     db_session.refresh(proposal)
@@ -767,7 +781,10 @@ def test_audit_insert_failure_rolls_back_category_unassignment(db_session):
     sqlalchemy_event.listen(db_session, "after_flush", fail_supersession_audit)
     try:
         with pytest.raises(RuntimeError, match="supersession audit insertion failure"):
-            unassign_category(db_session, competition.id, category.slug, reviewer=reviewer)
+            unassign_category(
+                db_session, competition.id, category.slug, reviewer=reviewer,
+                expected_revision=competition.revision,
+            )
     finally:
         sqlalchemy_event.remove(db_session, "after_flush", fail_supersession_audit)
 
