@@ -10,6 +10,7 @@ import {
   type SavedOpportunityPage,
 } from "../lib/saved-opportunities";
 import { AUTH_LOGOUT_EVENT } from "../lib/submissions";
+import { availabilityLabel } from "../lib/competition-trust";
 
 const PAGE_SIZE = 20;
 
@@ -138,8 +139,11 @@ export function SavedOpportunitiesListView({
                   <li className="saved-opportunity-row" key={item.competition_id}>
                     <div>
                       <h2>
-                        <Link href={`/competitions/${item.competition_id}`}>{item.title}</Link>
+                        {item.availability === "published" || item.availability === "cancelled"
+                          ? <Link href={`/competitions/${item.competition_id}`}>{item.title}</Link>
+                          : item.title}
                       </h2>
+                      <p className="lifecycle-status">{availabilityLabel(item)}</p>
                       <p>
                         {[item.format, item.event_starts_on ?? item.event_starts_at
                           ? `Starts ${item.event_starts_on ?? item.event_starts_at}`
@@ -190,6 +194,7 @@ export function SavedOpportunitiesListView({
 
 export function SavedOpportunitiesList({ apiBaseUrl }: { apiBaseUrl: string }) {
   const [offset, setOffset] = useState(0);
+  const [refresh, setRefresh] = useState(0);
   const [state, setState] = useState<SavedOpportunitiesListState>({ type: "loading" });
   const [removingId, setRemovingId] = useState<number | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -222,7 +227,13 @@ export function SavedOpportunitiesList({ apiBaseUrl }: { apiBaseUrl: string }) {
         }
       });
     return () => { active = false; };
-  }, [apiBaseUrl, offset, updateState]);
+  }, [apiBaseUrl, offset, refresh, updateState]);
+
+  useEffect(() => {
+    const refresh = () => { setRefresh(value => value + 1); };
+    window.addEventListener("focus", refresh);
+    return () => window.removeEventListener("focus", refresh);
+  }, []);
 
   useEffect(() => {
     const handleLogout = () => {

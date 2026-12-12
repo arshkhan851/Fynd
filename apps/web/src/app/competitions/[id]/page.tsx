@@ -7,6 +7,7 @@ import { SiteHeader } from "@/components/site-header";
 import { SaveOpportunityButton } from "@/components/save-opportunity-button";
 import { APP_NAME } from "@/lib/config";
 import { getCompetition } from "@/lib/competitions";
+import { availabilityLabel } from "@/lib/competition-trust";
 
 type CompetitionDetailPageProps = {
   params: Promise<{ id: string }>;
@@ -89,6 +90,11 @@ export default async function CompetitionDetailPage({
             {competition.format ?? "Competition details"}
           </p>
           <h1 className="editorial-heading">{competition.title}</h1>
+          <p className="lifecycle-status" role="status">{availabilityLabel(competition)}</p>
+          <p>{competition.verification_status === "source_checked" && competition.last_verified_at
+            ? `Sources last checked: ${competition.last_verified_at}`
+            : competition.verification_status === "needs_review" ? "Source information needs review."
+            : "Source verification has not been recorded."}</p>
           {competition.categories.length > 0 && (
             <ul aria-label="Categories" className="tag-list">
               {competition.categories.map((category) => (
@@ -99,10 +105,10 @@ export default async function CompetitionDetailPage({
               ))}
             </ul>
           )}
-          <SaveOpportunityButton
+          {competition.availability === "published" && <SaveOpportunityButton
             competitionId={competition.id}
             apiBaseUrl={process.env.API_BASE_URL ?? ""}
-          />
+          />}
         </section>
 
         <ul aria-label="Competition metadata" className="metadata-strip">
@@ -111,6 +117,7 @@ export default async function CompetitionDetailPage({
           <MetadataItem label="Ends" value={ends} />
           <MetadataItem label="Registration opens" value={registrationOpens} />
           <MetadataItem label="Registration deadline" value={registrationDeadline} />
+          <MetadataItem label="Deadline precision" value={competition.deadline_precision === "date" ? "Date only — no closing time provided" : competition.deadline_precision === "timestamp" ? "Timestamp with timezone" : "Unknown"} />
           <MetadataItem label="Timezone" value={competition.event_timezone} />
         </ul>
 
@@ -150,7 +157,7 @@ export default async function CompetitionDetailPage({
                     <ExternalLink href={competition.official_url}>Official website</ExternalLink>
                   </li>
                 )}
-                {competition.registration_url && (
+                {competition.registration_url && competition.availability === "published" && (
                   <li>
                     <ExternalLink href={competition.registration_url}>
                       Registration

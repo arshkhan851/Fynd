@@ -1,0 +1,122 @@
+"""Test-only API entry point. Never import from application or deployment code.
+
+The disposable harness supplies explicit migration identity and a random mailbox key.
+Only email transport is replaced; authentication, cookies and all lifecycle routes are real.
+"""
+
+import os
+import secrets
+from datetime import date
+
+import dotenv
+from fastapi import Header, HTTPException
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import Session
+from sqlalchemy.pool import NullPool
+
+from app.migration_safety import validate_configuration, verify_identity
+
+
+def create_app():
+    if os.environ.get("FYND_MIGRATION_TARGET") != "test":
+        raise RuntimeError("Disposable test mode required")
+    key = os.environ.get("FYND_E2E_KEY", "")
+    if len(key) < 32:
+        raise RuntimeError("Explicit temporary mailbox key required")
+    target = validate_configuration(os.environ)
+    engine = create_engine(target.url, poolclass=NullPool, hide_parameters=True)
+    with engine.connect() as connection:
+        verify_identity(connection, target)
+    # Prevent application dotenv loading. The guarded target is the only URL used.
+    dotenv.load_dotenv = lambda *args, **kwargs: False
+    os.environ["DATABASE_URL"] = target.url.render_as_string(hide_password=False)
+    from app.auth.email import BaseEmailProvider
+    from app.auth.models import User
+    from app.auth.router import get_email_provider_factory
+    from app.competition_mutations import canonical_write, write_canonical_fields
+    from app.main import app
+    from app.models import Category, Competition, CompetitionCategory, OrganizerSubmission
+
+    with Session(engine) as db, db.begin():
+        owner = User(email="owner@example.test", is_active=True)
+        admin = User(email="admin@example.test", is_active=True, is_admin=True)
+        outsider = User(email="outsider@example.test", is_active=True)
+        db.add_all([owner, admin, outsider])
+        db.flush()
+        category = Category(name="E2E Engineering", slug="e2e-engineering")
+        competition = Competition(
+            title="E2E Original challenge",
+            description="A deterministic test listing",
+            is_published=True,
+            publication_state="published",
+            revision=0,
+            official_url="https://example.test/event",
+            registration_url="https://example.test/register",
+            format="online",
+            registration_deadline_on=date(2027, 1, 1),
+        )
+        db.add_all([category, competition])
+        db.flush()
+        db.add(
+            CompetitionCategory(
+                competition_id=competition.id,
+                category_id=category.id,
+                is_primary=True,
+            )
+        )
+        db.add(
+            OrganizerSubmission(
+                submitter_user_id=owner.id,
+                status="approved",
+                approved_competition_id=competition.id,
+                title=competition.title,
+                description="Fixture originally supplied with permission",
+                organizer_name="E2E Organizer",
+                organizer_email=owner.email,
+                official_url=competition.official_url,
+                registration_url=competition.registration_url,
+                registration_deadline_on=date(2027, 1, 1),
+                event_starts_on=date(2027, 2, 1),
+                event_ends_on=date(2027, 2, 2),
+                format="online",
+                registration_price_status="free",
+            )
+        )
+        cid = competition.id
+
+    mailbox = {}
+
+    class Inbox(BaseEmailProvider):
+        def send_magic_link(self, email, raw_token):
+            mailbox[email] = raw_token
+
+    app.dependency_overrides[get_email_provider_factory] = lambda: Inbox
+
+    def authorize(supplied):
+        if not secrets.compare_digest(supplied or "", key):
+            raise HTTPException(403, "Test harness only")
+
+    @app.get("/__e2e/mail")
+    def mail(email: str, x_e2e_key: str = Header(default="")):
+        authorize(x_e2e_key)
+        token = mailbox.pop(email, None)
+        if not token:
+            raise HTTPException(404, "No test message")
+        return {"token": token}
+
+    @app.get("/__e2e/fixture")
+    def fixture(x_e2e_key: str = Header(default="")):
+        authorize(x_e2e_key)
+        return {"competition_id": cid}
+
+    @app.post("/__e2e/advance-revision")
+    def advance(x_e2e_key: str = Header(default="")):
+        authorize(x_e2e_key)
+        # Represent another legitimate canonical writer, never rebase the request.
+        with Session(engine) as db, db.begin():
+            revision = db.scalar(select(Competition.revision).where(Competition.id == cid))
+            with canonical_write(db, cid, expected_revision=revision) as competition:
+                write_canonical_fields(competition, {"description": "Updated independently"})
+        return {"advanced": True}
+
+    return app

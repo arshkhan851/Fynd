@@ -218,7 +218,7 @@ async function submitAdminReviewAction(
   baseUrl: string,
   submissionId: number,
   action: "start-review" | "reject" | "approve",
-  body?: { reason: string } | Record<string, never>,
+  body?: { reason: string } | Record<string, number> | Record<string, never>,
 ): Promise<AdminSubmissionDetail> {
   if (!Number.isSafeInteger(submissionId) || submissionId < 1) {
     throw new AdminApiError(404, "Submission not found.");
@@ -259,9 +259,8 @@ export function rejectAdminSubmission(baseUrl: string, submissionId: number, rea
   return submitAdminReviewAction(baseUrl, submissionId, "reject", { reason: reason.trim() });
 }
 
-export function approveAdminSubmission(baseUrl: string, submissionId: number): Promise<AdminSubmissionDetail> {
-  // The backend permits omitted selection IDs; an empty request explicitly leaves both unset.
-  return submitAdminReviewAction(baseUrl, submissionId, "approve", {});
+export function approveAdminSubmission(baseUrl: string, submissionId: number, existing?: { existing_competition_id: number; expected_revision: number; existing_organizer_id?: number }): Promise<AdminSubmissionDetail> {
+  return submitAdminReviewAction(baseUrl, submissionId, "approve", existing ?? {});
 }
 
 export async function createSubmission(baseUrl: string, payload: Omit<SubmissionCreatePayload, "consent"> & { consentAccepted: true }): Promise<CreatedSubmission> {

@@ -13,6 +13,7 @@ export function SiteHeader() {
           <Link href="/#competitions">Competitions</Link>
           <Link href="/saved-opportunities">Saved Opportunities</Link>
           <Link href="/submit">Submit an event</Link>
+          <Link href="/submissions/changes">Manage listings</Link>
         </nav>
         <AccountControl apiBaseUrl={process.env.API_BASE_URL ?? ""} />
       </div>

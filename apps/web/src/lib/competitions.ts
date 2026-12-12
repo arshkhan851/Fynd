@@ -1,4 +1,6 @@
-export type Competition = {
+import type { CompetitionTrust } from "./competition-trust";
+
+export type Competition = CompetitionTrust & {
   id: number;
   title: string;
   format: string | null;

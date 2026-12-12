@@ -7,6 +7,7 @@ import { getCurrentUser } from "@/lib/submissions";
 import { resolveAdminAccess } from "@/lib/admin-access";
 import { AdminApiError } from "@/lib/submissions";
 import { AdminDashboardState, AdminDashboardView } from "@/components/admin-dashboard-view";
+import Link from "next/link";
 
 export function AdminDashboard({ apiBaseUrl }: { apiBaseUrl: string }) {
   const [offset, setOffset] = useState(0);
@@ -43,5 +44,5 @@ export function AdminDashboard({ apiBaseUrl }: { apiBaseUrl: string }) {
     (state.type === "empty" || state.type === "results") && state.page.offset !== offset
       ? { type: "loading" as const }
       : state;
-  return <AdminDashboardView state={visibleState} onPage={setOffset} onRetry={() => setRetry((value) => value + 1)} />;
+  return <><p className="page-shell"><Link href="/admin/changes">Published listing changes</Link></p><AdminDashboardView state={visibleState} onPage={setOffset} onRetry={() => setRetry((value) => value + 1)} /></>;
 }
