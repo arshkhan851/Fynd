@@ -5,7 +5,7 @@ import { CompetitionCard } from "@/components/competition-card";
 import { SiteHeader } from "@/components/site-header";
 import { APP_NAME } from "@/lib/config";
 import { getCompetitionCategories, getCompetitions } from "@/lib/competitions";
-import { checkHealth } from "@/lib/health";
+import { catalogAvailability, checkHealth } from "@/lib/health";
 
 export const metadata = { title: `${APP_NAME} — competition index` };
 
@@ -32,6 +32,7 @@ export default async function Home({ searchParams }: HomeProps) {
     getCompetitionCategories(),
   ]);
   const page = result.status === "ok" ? result.data : null;
+  const availability = catalogAvailability(health, result, categories);
   const competitions = page?.items ?? [];
   const hasFilters = Boolean(q || category);
   const previousOffset = Math.max(0, offset - (page?.limit ?? 20));
@@ -62,11 +63,9 @@ export default async function Home({ searchParams }: HomeProps) {
           <div className="health-note" role="status">
             <span
               aria-hidden="true"
-              className={health.status === "ok" ? "health-dot health-dot--ok" : "health-dot"}
+              className={availability.available ? "health-dot health-dot--ok" : "health-dot"}
             />
-            {health.status === "ok"
-              ? "API connected"
-              : `API unavailable: ${health.message}`}
+            {availability.message}
           </div>
         </section>
 

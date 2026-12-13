@@ -4,6 +4,20 @@ export type HealthResult =
 
 const DEFAULT_TIMEOUT_MS = 3000;
 
+export function catalogAvailability(
+  health: HealthResult,
+  competitions: { status: string },
+  categories: { status: string },
+): { available: boolean; message: string } {
+  if (health.status !== "ok") {
+    return { available: false, message: `API unavailable: ${health.message}` };
+  }
+  if (competitions.status !== "ok" || categories.status !== "ok") {
+    return { available: false, message: "API responding; catalog temporarily unavailable" };
+  }
+  return { available: true, message: "Catalog available" };
+}
+
 export async function checkHealth(
   baseUrl: string | undefined = process.env.API_BASE_URL,
   timeoutMs: number = DEFAULT_TIMEOUT_MS,

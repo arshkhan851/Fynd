@@ -3,10 +3,10 @@
 import Link from "next/link";
 import { type FormEvent, useState } from "react";
 
-import { requestMagicLink } from "@/lib/submissions";
+import { requestMagicLink, signInReturnPath } from "@/lib/submissions";
 
 export function LoginForm({ apiBaseUrl, next }: { apiBaseUrl: string; next: string | undefined }) {
-  const returnTo = next?.startsWith("/") && !next.startsWith("//") ? next : "/";
+  const returnTo = signInReturnPath(next);
   const [email, setEmail] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");

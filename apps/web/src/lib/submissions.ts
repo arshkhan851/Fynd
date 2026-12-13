@@ -95,6 +95,12 @@ export class AdminApiError extends Error {
 }
 
 const verificationRequests = new Map<string, Promise<void>>();
+
+export function signInReturnPath(path: string | null | undefined): string {
+  // Browsers normalize backslashes and strip tabs/newlines when parsing URLs.
+  if (!path?.startsWith("/") || path.startsWith("//") || path.includes("\\")) return "/";
+  return Array.from(path).some((char) => char.charCodeAt(0) < 32) ? "/" : path;
+}
 async function apiFetch(baseUrl: string, path: string, init?: RequestInit): Promise<Response> {
   if (!baseUrl) throw new Error("API_BASE_URL is not set");
   return fetch(new URL(path, baseUrl), {

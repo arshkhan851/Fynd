@@ -7,12 +7,26 @@ from datetime import UTC, datetime, timedelta
 from threading import Barrier, Lock
 from uuid import uuid4
 
+import psycopg
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from integration_database_guard import guard_isolated_postgres_integration_tests
-from sqlalchemy import DateTime, delete, func, insert, inspect, literal, select, text, tuple_
+from sqlalchemy import (
+    DateTime,
+    create_engine,
+    delete,
+    event,
+    func,
+    insert,
+    inspect,
+    literal,
+    select,
+    text,
+    tuple_,
+)
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import NullPool
 
 import app.models  # noqa: F401 - register all ORM relationships
 from app.auth.email import BaseEmailProvider, EmailDeliveryError
@@ -153,6 +167,120 @@ def _counter_rows(db: Session, *, scope: str, key_id: str, digest: bytes):
             AuthRateLimitCounter.identifier_digest == digest,
         )
     ).all()
+
+
+def _persisted_pair(email, client_ip, keyring):
+    counts = {}
+    with _TestSession() as db:
+        for scope, value in (("email", email), ("ip", client_ip)):
+            (item,) = derive_identifier_digests(scope, value, keyring)
+            rows = _counter_rows(db, scope=scope, key_id=item.key_id, digest=item.digest)
+            assert all(row.window_start == fixed_window_start(row.window_start) for row in rows)
+            counts[scope] = {row.window_start: row.request_count for row in rows}
+    assert counts["email"] == counts["ip"]
+    return counts["email"]
+
+
+def test_overlapping_updates_keep_independent_pairs_separate(rate_limit_case):
+    email, client_ip, keyring = rate_limit_case
+    pairs = [
+        (email, client_ip),
+        (f"{uuid4().hex}@example.org", ipaddress.IPv6Address(uuid4().int).compressed),
+    ]
+    jobs = [0] * 5 + [1] * 3
+    barrier = Barrier(len(jobs))
+
+    def increment(index):
+        address, peer = pairs[index]
+        with _TestSession() as db:
+            db.execute(text("SET LOCAL lock_timeout = '10s'"))
+            pid = db.scalar(text("SELECT pg_backend_pid()"))
+            window = _database_window_start(db)
+            barrier.wait(timeout=15)
+            decision = increment_request_counters(
+                db, email=address, client_ip=peer, keyring=keyring
+            )
+            assert decision.email_count == decision.ip_count
+            return pid, window, decision.email_count
+
+    try:
+        expected = [{}, {}]
+        for index, (address, peer) in enumerate(pairs):
+            with _TestSession() as db:
+                window = _database_window_start(db)
+                first = increment_request_counters(
+                    db, email=address, client_ip=peer, keyring=keyring
+                )
+                assert first.email_count == first.ip_count == 1
+            expected[index][window] = 1
+            assert _persisted_pair(address, peer, keyring) == expected[index]
+        with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+            results = list(pool.map(increment, jobs))
+        assert len({pid for pid, _, _ in results}) == len(jobs)
+        for index, (address, peer) in enumerate(pairs):
+            for window in {w for i, (_, w, _) in zip(jobs, results, strict=True) if i == index}:
+                returned = sorted(
+                    n for i, (_, w, n) in zip(jobs, results, strict=True)
+                    if i == index and w == window
+                )
+                start = expected[index].get(window, 0)
+                expected[index][window] = start + len(returned)
+                assert returned == list(range(start + 1, start + len(returned) + 1))
+            assert _persisted_pair(address, peer, keyring) == expected[index]
+            assert sum(expected[index].values()) == 1 + jobs.count(index)
+    finally:
+        _cleanup_integrated_request_data([pairs[1][0]], pairs[1][1], keyring)
+
+
+@pytest.mark.parametrize("failure", ["constraint", "disconnect"])
+def test_failed_commit_rolls_back_existing_pair_and_allows_recovery(rate_limit_case, failure):
+    email, client_ip, keyring = rate_limit_case
+    args = dict(email=email, client_ip=client_ip, keyring=keyring)
+    with _TestSession() as db:
+        increment_request_counters(db, **args)
+    before = _persisted_pair(*rate_limit_case)
+    assert sum(before.values()) == 1
+    digest = derive_identifier_digests("ip", client_ip, keyring)[0].digest
+    reached = []
+
+    def interrupt(session):
+        rows = _counter_rows(session, scope="ip", key_id=keyring.current.key_id, digest=digest)
+        reached.append(sum(row.request_count for row in rows))
+        if failure == "disconnect":
+            session.connection().connection.driver_connection.close()
+        else:
+            rows[0].request_count = 0
+            session.flush()
+
+    with _TestSession() as db:
+        event.listen(db, "before_commit", interrupt, once=True)
+        with pytest.raises(RateLimitStorageError, match="temporarily unavailable"):
+            increment_request_counters(db, **args)
+        assert reached == [2]
+        assert not db.in_transaction()
+        assert _persisted_pair(*rate_limit_case) == before
+        increment_request_counters(db, **args)
+    assert sum(_persisted_pair(*rate_limit_case).values()) == 2
+
+
+def test_unavailable_driver_fails_closed(rate_limit_case):
+    email, client_ip, keyring = rate_limit_case
+    attempts = []
+
+    def unavailable():
+        attempts.append(True)
+        raise psycopg.OperationalError("synthetic unavailable database")
+
+    isolated = create_engine(engine.url, creator=unavailable, poolclass=NullPool)
+    try:
+        with Session(isolated) as db:
+            with pytest.raises(RateLimitStorageError, match="temporarily unavailable") as failure:
+                increment_request_counters(db, email=email, client_ip=client_ip, keyring=keyring)
+            assert attempts == [True]
+            assert "synthetic" not in str(failure.value)
+            assert not db.in_transaction()
+    finally:
+        isolated.dispose()
 
 
 def test_atomic_increments_preserve_over_limit_attempts(rate_limit_case):

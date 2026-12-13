@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 
-import { verifyMagicLinkOnce } from "@/lib/submissions";
+import { signInReturnPath, verifyMagicLinkOnce } from "@/lib/submissions";
 
 export function MagicLinkVerifier({ apiBaseUrl, token }: { apiBaseUrl: string; token: string }) {
   const router = useRouter();
@@ -16,7 +16,7 @@ export function MagicLinkVerifier({ apiBaseUrl, token }: { apiBaseUrl: string; t
       if (!active) return;
       const returnTo = sessionStorage.getItem("fynd_return_to");
       sessionStorage.removeItem("fynd_return_to");
-      const safe = returnTo?.startsWith("/") && !returnTo.startsWith("//") ? returnTo : "/";
+      const safe = signInReturnPath(returnTo);
       setMessage("You’re signed in. Taking you back…");
       router.replace(safe);
     }).catch((error: unknown) => {

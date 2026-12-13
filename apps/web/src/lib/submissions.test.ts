@@ -1,7 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { toggleCategory } from "./category-selection";
-import { createSubmission, getCurrentUser, logoutCurrentUser, requestMagicLink, verifyMagicLink, verifyMagicLinkOnce } from "./submissions";
+import { createSubmission, getCurrentUser, logoutCurrentUser, requestMagicLink, signInReturnPath, verifyMagicLink, verifyMagicLinkOnce } from "./submissions";
+
+it("keeps sign-in redirects local even after browser URL normalization", () => {
+  for (const path of [null, "https://example.org", "//example.org", "/\\example.org", "/\t/example.org"]) {
+    expect(signInReturnPath(path)).toBe("/");
+  }
+  expect(signInReturnPath("/saved?page=2#list")).toBe("/saved?page=2#list");
+});
 import { CURRENT_CONSENT_DECLARATION_TEXT, CURRENT_CONSENT_DECLARATION_VERSION } from "./submission-consent";
 
 afterEach(() => vi.restoreAllMocks());

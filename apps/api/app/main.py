@@ -14,6 +14,7 @@ from app.competition_changes.router import router as changes_router
 from app.competition_trust import CompetitionTrust, trust
 from app.competition_visibility import public_competition_visibility_predicate
 from app.database import check_database_connectivity, get_db
+from app.diagnostics import log_failure
 from app.models import (
     Category,
     Competition,
@@ -152,7 +153,8 @@ def health() -> dict:
 def database_health() -> dict:
     try:
         check_database_connectivity()
-    except Exception:
+    except Exception as exc:
+        log_failure("database_health", exc)
         raise HTTPException(status_code=503, detail={"status": "unavailable"}) from None
     return {"status": "ok"}
 
@@ -188,7 +190,8 @@ def list_competitions(
             .limit(limit)
             .offset(offset)
         ).all()
-    except Exception:
+    except Exception as exc:
+        log_failure("catalog_list", exc)
         raise HTTPException(status_code=503, detail={"status": "unavailable"}) from None
 
     return CompetitionListResponse(
@@ -236,7 +239,8 @@ def list_categories(session: Annotated[Session, Depends(get_db)]) -> list[Catego
     )
     try:
         rows = session.execute(statement).all()
-    except Exception:
+    except Exception as exc:
+        log_failure("catalog_categories", exc)
         raise HTTPException(status_code=503, detail={"status": "unavailable"}) from None
     return [CategoryCount(**row._mapping) for row in rows]
 
@@ -268,7 +272,8 @@ def get_competition(
     )
     try:
         competition = session.scalars(statement).one_or_none()
-    except Exception:
+    except Exception as exc:
+        log_failure("catalog_detail", exc)
         raise HTTPException(status_code=503, detail={"status": "unavailable"}) from None
 
     if competition is None:

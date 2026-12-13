@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 
 from app.auth.email_address import normalize_email
 from app.auth.models import AuthRateLimitCounter
+from app.diagnostics import log_failure
 
 RATE_LIMIT_WINDOW_SECONDS = 900
 EMAIL_REQUEST_LIMIT = 5
@@ -201,6 +202,7 @@ def _database_window_start(
 
 def _database_failure(db: Session, error: Exception) -> None:
     if isinstance(error, SQLAlchemyError):
+        log_failure("auth_rate_limit_storage", error)
         try:
             db.rollback()
         except SQLAlchemyError:

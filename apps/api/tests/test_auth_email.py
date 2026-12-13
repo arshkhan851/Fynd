@@ -1,12 +1,13 @@
 import hashlib
 import importlib
 import uuid
+from datetime import UTC
 
 import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, func, select
+from sqlalchemy import create_engine, event, func, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -52,6 +53,13 @@ def auth_client(monkeypatch):
     EmailAuthToken.__table__.create(engine)
     UserSession.__table__.create(engine)
     factory = sessionmaker(bind=engine, class_=Session, expire_on_commit=False)
+
+    @event.listens_for(factory, "loaded_as_persistent")
+    def restore_sqlite_timezone(session, row):
+        # SQLite strips UTC offsets from the session expiry written by the service.
+        if isinstance(row, UserSession) and row.expires_at.tzinfo is None:
+            row.expires_at = row.expires_at.replace(tzinfo=UTC)
+
     provider = CapturingEmailProvider()
     app = FastAPI()
     app.state.rate_limit_calls = []
@@ -295,6 +303,27 @@ def test_normalized_request_token_verifies_and_authenticates_normalized_user(aut
         created_session = db.scalar(select(UserSession))
         assert created_session is not None
         assert db.get(User, created_session.user_id).email == "user@example.org"
+
+
+def test_mock_delivery_session_replay_and_logout(auth_client):
+    client, _, provider = auth_client
+    client.base_url = httpx.URL("https://testserver")
+    assert client.get("/api/v1/auth/me").status_code == 401
+    requested = client.post("/api/v1/auth/request-link", json={"email": "user@example.org"})
+    assert requested.status_code == 202
+    assert len(provider.sent) == 1
+    payload = {"token": provider.sent[0][1]}
+    verified = client.post("/api/v1/auth/verify", json=payload)
+    assert verified.status_code == 200
+    cookie = verified.headers["set-cookie"].lower()
+    assert all(flag in cookie for flag in ("httponly", "secure", "samesite=lax"))
+    assert client.post("/api/v1/auth/verify", json=payload).status_code == 401
+    assert client.get("/api/v1/auth/me").status_code == 200
+    session = client.cookies["fynd_session"]
+    assert client.post("/api/v1/auth/logout").status_code == 200
+    assert "fynd_session" not in client.cookies
+    client.cookies.set("fynd_session", session)
+    assert client.get("/api/v1/auth/me").status_code == 401
 
 
 def test_legacy_mixed_case_user_is_reused_without_modification(auth_client):

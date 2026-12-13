@@ -30,6 +30,7 @@ from app.auth.service import (
     verify_magic_token_and_create_session,
 )
 from app.database import get_db
+from app.diagnostics import log_failure
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 _GENERIC_REQUEST_LINK_RESPONSE = {
@@ -123,7 +124,8 @@ def request_magic_link(
         RateLimitConfigurationError,
         RateLimitIdentifierError,
         RateLimitStorageError,
-    ):
+    ) as exc:
+        log_failure("auth_rate_limit", exc)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail=_RATE_LIMIT_UNAVAILABLE_DETAIL,
@@ -134,7 +136,8 @@ def request_magic_link(
 
     try:
         email_provider = email_provider_factory()
-    except EmailProviderConfigurationError:
+    except EmailProviderConfigurationError as exc:
+        log_failure("auth_provider_configuration", exc)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Authentication email service is temporarily unavailable.",
@@ -148,7 +151,8 @@ def request_magic_link(
         return _GENERIC_REQUEST_LINK_RESPONSE
     try:
         email_provider.send_magic_link(payload.email, raw_token)
-    except EmailDeliveryError:
+    except EmailDeliveryError as exc:
+        log_failure("auth_email_delivery", exc)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Authentication email service is temporarily unavailable.",
