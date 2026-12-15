@@ -31,7 +31,8 @@ def get_database_url() -> URL:
 
 
 DATABASE_URL = get_database_url()
-engine: Engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+# State the SQLAlchemy QueuePool checkout bound explicitly (its current default).
+engine: Engine = create_engine(DATABASE_URL, pool_pre_ping=True, pool_timeout=30)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
 

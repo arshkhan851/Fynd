@@ -2,16 +2,54 @@
 
 import ipaddress
 import os
+from concurrent.futures import TimeoutError as FutureTimeout
 from typing import Any
 
 from sqlalchemy import text
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import ArgumentError
 
+from app.postgres_test_safety import bound_test_engine, reject_ambient_pg
+
 EXPECTED_DATABASE_HOST = "127.0.0.1"
 EXPECTED_DATABASE_NAME = "fynd_test"
 EXPECTED_DATABASE_USER = "fynd_test_user"
 EXPECTED_INTERNAL_SERVER_PORT = 5432
+PERSISTENCE_WORKER_TIMEOUT_EXIT = 124
+
+
+def finish_persistence_worker(executor, future, timeout: float = 12) -> None:
+    """Exit the test process if a live DB worker cannot be stopped safely.
+
+    Python cannot forcibly terminate a running ThreadPoolExecutor task. On timeout,
+    cancel queued work and terminate this pytest process immediately. The controlled
+    parent runner then reaps its process tree before disposing the isolated database.
+    """
+    timed_out = False
+    try:
+        if future is not None:
+            future.result(timeout=timeout)
+    except FutureTimeout:
+        if future is not None and not future.done():
+            timed_out = True
+            try:
+                executor.shutdown(wait=False, cancel_futures=True)
+            finally:
+                try:
+                    os.write(
+                        2,
+                        b"Persistence worker exceeded its deadline; terminating pytest process "
+                        b"so the parent runner can dispose the isolated database.\n",
+                    )
+                except OSError:
+                    pass
+                os._exit(PERSISTENCE_WORKER_TIMEOUT_EXIT)
+        # A timeout racing with completion is resolved by reading the result.
+        if future is not None:
+            future.result()
+    finally:
+        if not timed_out:
+            executor.shutdown(wait=True, cancel_futures=True)
 
 
 def validate_test_host_port(value: object) -> int:
@@ -53,6 +91,7 @@ def validate_database_target(
     expected_host_port: object,
 ) -> str:
     """Validate configured URLs and return a canonical expected server IP."""
+    reject_ambient_pg(os.environ)
     host_port = validate_test_host_port(expected_host_port)
     if not database_url:
         raise RuntimeError("Integration tests require an explicit isolated DATABASE_URL")
@@ -95,10 +134,7 @@ def validate_database_target(
             engine_url.database,
             engine_url.username,
         )
-        if (
-            engine_url.get_backend_name() != "postgresql"
-            or engine_target != expected_target
-        ):
+        if engine_url.get_backend_name() != "postgresql" or engine_target != expected_target:
             raise RuntimeError("Integration tests refuse a non-isolated SQLAlchemy engine target")
 
     if not expected_server_address:
@@ -157,7 +193,8 @@ def guard_isolated_postgres_integration_tests() -> None:
 
     from app.database import engine
 
-    validate_database_target(
-        database_url, engine.url, canonical_server_address, expected_host_port
-    )
+    validate_database_target(database_url, engine.url, canonical_server_address, expected_host_port)
+    # Recheck after application import: dotenv must not introduce libpq overrides.
+    reject_ambient_pg(os.environ)
+    bound_test_engine(engine)
     verify_live_database_identity(engine, canonical_server_address)

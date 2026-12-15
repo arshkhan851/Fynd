@@ -13,6 +13,92 @@ from integration_database_guard import (
 )
 from sqlalchemy.engine import make_url
 
+from app import postgres_test_safety
+
+PG_OVERRIDES = (
+    "PGHOST",
+    "PGHOSTADDR",
+    "PGPORT",
+    "PGDATABASE",
+    "PGUSER",
+    "PGPASSWORD",
+    "PGPASSFILE",
+    "PGSERVICE",
+    "PGSERVICEFILE",
+    "PGSYSCONFDIR",
+    "PGOPTIONS",
+    "PGSSLMODE",
+    "PGSSLROOTCERT",
+    "PGCONNECT_TIMEOUT",
+    "PGTARGETSESSIONATTRS",
+    "PGLOADBALANCEHOSTS",
+    "pgHostAddr",
+)
+
+
+@pytest.mark.parametrize("name", PG_OVERRIDES)
+def test_ambient_override_rejected_before_import_or_connection(monkeypatch, name):
+    monkeypatch.setenv(name, "synthetic-override")
+    monkeypatch.delitem(sys.modules, "app.database", raising=False)
+    with pytest.raises(RuntimeError, match="ambient PG"):
+        guard_isolated_postgres_integration_tests()
+    assert "app.database" not in sys.modules
+
+
+def test_empty_ambient_override_is_allowed():
+    postgres_test_safety.reject_ambient_pg({"PGHOSTADDR": "", "PATH": "example"})
+
+
+def test_test_engine_connection_parameters_are_bounded(monkeypatch):
+    from sqlalchemy import create_engine
+
+    engine = create_engine("postgresql+psycopg://test@127.0.0.1:56001/fynd_test")
+    postgres_test_safety.bound_test_engine(engine)
+    postgres_test_safety.bound_test_engine(engine)
+    parameters = {}
+    # Real SQLAlchemy event dispatch; no physical connection is opened.
+    engine.dialect.dispatch.do_connect(engine.dialect, None, [], parameters)
+    assert parameters["connect_timeout"] == 5
+    assert "statement_timeout=30000" in parameters["options"]
+    assert "lock_timeout=10000" in parameters["options"]
+    monkeypatch.setenv("PGHOSTADDR", "unexpected")
+    with pytest.raises(RuntimeError, match="ambient PG"):
+        engine.dialect.dispatch.do_connect(engine.dialect, None, [], {})
+    engine.dispose()
+
+
+def test_application_engine_pool_checkout_timeout_is_explicit():
+    from app.database import engine
+
+    assert engine.pool.timeout() == 30
+
+
+def test_stuck_worker_exits_pytest_process_before_cleanup_can_continue(tmp_path):
+    import subprocess
+    from pathlib import Path
+
+    from integration_database_guard import PERSISTENCE_WORKER_TIMEOUT_EXIT
+
+    helper = Path(__file__).with_name("integration_database_guard.py")
+    script = (
+        "import sys; sys.path.insert(0,'tests'); "
+        "from concurrent.futures import ThreadPoolExecutor; "
+        "from threading import Event; "
+        "from integration_database_guard import finish_persistence_worker; "
+        "e=ThreadPoolExecutor(max_workers=1); f=e.submit(Event().wait); "
+        "finish_persistence_worker(e,f,timeout=0.05); print('cleanup must not run')"
+    )
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", script],
+        cwd=helper.parent.parent,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert result.returncode == PERSISTENCE_WORKER_TIMEOUT_EXIT
+    assert "terminating pytest process" in result.stderr
+    assert "cleanup must not run" not in result.stdout
+
 
 @pytest.mark.parametrize(
     "database_url",
@@ -103,9 +189,7 @@ def test_guard_rejects_engine_url_port_mismatch():
     ],
 )
 def test_guard_rejects_configured_url_query_parameters(query):
-    configured = (
-        "postgresql://fynd_test_user:secret@127.0.0.1:56001/fynd_test?" + query
-    )
+    configured = "postgresql://fynd_test_user:secret@127.0.0.1:56001/fynd_test?" + query
 
     with pytest.raises(RuntimeError, match="DATABASE_URL query parameters"):
         validate_database_target(configured, None, "172.17.0.2", "56001")

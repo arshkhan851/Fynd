@@ -7,7 +7,10 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from integration_database_guard import guard_isolated_postgres_integration_tests
+from integration_database_guard import (
+    finish_persistence_worker,
+    guard_isolated_postgres_integration_tests,
+)
 from sqlalchemy import delete, exists, func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -131,10 +134,7 @@ def _validated_extraction(source_url, *, publisher_name="Extracted Events"):
 def _run_pipeline_to_fixture_candidate(db_session, monkeypatch, *, suffix="Pipeline Events"):
     registry_source_id = f"synthetic-test-source:{suffix}"
     source_url = f"https://events.example.test/2027/{suffix.lower().replace(' ', '-')}"
-    page = (
-        b"<html><body><h1>Pipeline Demo</h1>"
-        b"<p>Open to learners.</p></body></html>"
-    )
+    page = b"<html><body><h1>Pipeline Demo</h1><p>Open to learners.</p></body></html>"
     extraction_json = (
         '{"fields":[{"field":"title","value":"Pipeline Demo",'
         '"evidence":"Pipeline Demo"},{"field":"description",'
@@ -165,12 +165,8 @@ def _run_pipeline_to_fixture_candidate(db_session, monkeypatch, *, suffix="Pipel
         events.append("model")
         return httpx.Response(200, json={"response": extraction_json})
 
-    monkeypatch.setattr(
-        "app.discovery.orchestration.authorize_source_execution", authorize
-    )
-    client = OllamaExtractionClient(
-        model="fixture-model", transport=httpx.MockTransport(model)
-    )
+    monkeypatch.setattr("app.discovery.orchestration.authorize_source_execution", authorize)
+    client = OllamaExtractionClient(model="fixture-model", transport=httpx.MockTransport(model))
     prepared = prepare_html(
         registry_source_id,
         source_url,
@@ -182,12 +178,8 @@ def _run_pipeline_to_fixture_candidate(db_session, monkeypatch, *, suffix="Pipel
     return summary, source_url, events
 
 
-def test_pipeline_fetches_extracts_and_persists_unpublished_candidate(
-    db_session, monkeypatch
-):
-    summary, source_url, events = _run_pipeline_to_fixture_candidate(
-        db_session, monkeypatch
-    )
+def test_pipeline_fetches_extracts_and_persists_unpublished_candidate(db_session, monkeypatch):
+    summary, source_url, events = _run_pipeline_to_fixture_candidate(db_session, monkeypatch)
 
     assert summary.discovered == 1
     assert summary.failed == summary.existing == summary.skipped == 0
@@ -217,9 +209,7 @@ def test_pipeline_fetches_extracts_and_persists_unpublished_candidate(
     }
 
 
-def test_pipeline_persistence_failure_rolls_back_all_candidate_rows(
-    db_session, monkeypatch
-):
+def test_pipeline_persistence_failure_rolls_back_all_candidate_rows(db_session, monkeypatch):
     original_flush = db_session.flush
     rollback_token = uuid4().hex
     publisher_name = f"Pipeline Rollback {rollback_token}"
@@ -228,8 +218,7 @@ def test_pipeline_persistence_failure_rolls_back_all_candidate_rows(
     registry_source_id = f"synthetic-test-source:{publisher_name}"
     page = b"<html><body><h1>Pipeline Demo</h1></body></html>"
     extraction_json = (
-        '{"fields":[{"field":"title","value":"Pipeline Demo",'
-        '"evidence":"Pipeline Demo"}]}'
+        '{"fields":[{"field":"title","value":"Pipeline Demo","evidence":"Pipeline Demo"}]}'
     )
 
     def authorize(source_id, registry_path):
@@ -257,21 +246,15 @@ def test_pipeline_persistence_failure_rolls_back_all_candidate_rows(
     partial_competition_ids = []
 
     def fail_evidence_flush(objects=None):
-        pending_evidence = [
-            row for row in db_session.new if isinstance(row, FieldEvidence)
-        ]
+        pending_evidence = [row for row in db_session.new if isinstance(row, FieldEvidence)]
         if pending_evidence:
             partial_competition_ids.extend(row.competition_id for row in pending_evidence)
             raise RuntimeError("simulated end-to-end evidence insert failure")
         return original_flush(objects=objects)
 
-    monkeypatch.setattr(
-        "app.discovery.orchestration.authorize_source_execution", authorize
-    )
+    monkeypatch.setattr("app.discovery.orchestration.authorize_source_execution", authorize)
     monkeypatch.setattr(db_session, "flush", fail_evidence_flush)
-    client = OllamaExtractionClient(
-        model="fixture-model", transport=httpx.MockTransport(model)
-    )
+    client = OllamaExtractionClient(model="fixture-model", transport=httpx.MockTransport(model))
     try:
         prepared = prepare_html(
             registry_source_id,
@@ -288,32 +271,39 @@ def test_pipeline_persistence_failure_rolls_back_all_candidate_rows(
     assert events == ["fetch", "model"]
     assert partial_competition_ids
     assert all(db_session.get(Competition, item) is None for item in partial_competition_ids)
-    assert db_session.scalar(
-        select(func.count())
-        .select_from(SourcePublisher)
-        .where(SourcePublisher.name == publisher_name)
-    ) == 0
-    assert db_session.scalar(
-        select(func.count())
-        .select_from(CompetitionSource)
-        .where(CompetitionSource.normalized_url == source_url)
-    ) == 0
-    assert db_session.scalar(
-        select(func.count())
-        .select_from(FieldEvidence)
-        .where(
-            FieldEvidence.source_id.in_(
-                select(CompetitionSource.id).where(
-                    CompetitionSource.normalized_url == source_url
+    assert (
+        db_session.scalar(
+            select(func.count())
+            .select_from(SourcePublisher)
+            .where(SourcePublisher.name == publisher_name)
+        )
+        == 0
+    )
+    assert (
+        db_session.scalar(
+            select(func.count())
+            .select_from(CompetitionSource)
+            .where(CompetitionSource.normalized_url == source_url)
+        )
+        == 0
+    )
+    assert (
+        db_session.scalar(
+            select(func.count())
+            .select_from(FieldEvidence)
+            .where(
+                FieldEvidence.source_id.in_(
+                    select(CompetitionSource.id).where(
+                        CompetitionSource.normalized_url == source_url
+                    )
                 )
             )
         )
-    ) == 0
+        == 0
+    )
 
 
-def test_prepared_execution_persists_unpublished_candidate(
-    db_session, monkeypatch
-):
+def test_prepared_execution_persists_unpublished_candidate(db_session, monkeypatch):
     publisher_name = f"Task 6F Execution {uuid4().hex}"
     registry_source_id = f"synthetic-test-source:{publisher_name}"
     source_url = f"https://events.example.test/2027/{uuid4().hex}"
@@ -342,9 +332,7 @@ def test_prepared_execution_persists_unpublished_candidate(
         return source
 
     monkeypatch.setattr(execution, "authorize_source_execution", authorize_for_execution)
-    monkeypatch.setattr(
-        orchestration, "authorize_source_execution", authorize_for_fetch
-    )
+    monkeypatch.setattr(orchestration, "authorize_source_execution", authorize_for_fetch)
 
     def fetch_page(request):
         events.append("fetch")
@@ -375,11 +363,15 @@ def test_prepared_execution_persists_unpublished_candidate(
         ) as client:
             trusted = authorize_for_execution(registry_source_id, None)
             prepared = execution._prepare_source(
-                trusted, ollama_client=client, registry_path=None, trigger="manual",
+                trusted,
+                ollama_client=client,
+                registry_path=None,
+                trigger="manual",
                 fetch_transport=httpx.MockTransport(fetch_page),
             )
             result = execution._persist_prepared_sources(
-                db_session, [(trusted, None, prepared)],
+                db_session,
+                [(trusted, None, prepared)],
             )
 
         assert events == [
@@ -400,9 +392,7 @@ def test_prepared_execution_persists_unpublished_candidate(
         assert outcome.persistence.failed == 0
 
         persisted_source = db_session.scalar(
-            select(CompetitionSource).where(
-                CompetitionSource.normalized_url == source_url
-            )
+            select(CompetitionSource).where(CompetitionSource.normalized_url == source_url)
         )
         assert persisted_source is not None
         persisted_source_id = persisted_source.id
@@ -428,29 +418,34 @@ def test_prepared_execution_persists_unpublished_candidate(
     finally:
         savepoint.rollback()
 
-    assert db_session.scalar(
-        select(func.count())
-        .select_from(CompetitionSource)
-        .where(CompetitionSource.normalized_url == source_url)
-    ) == 0
-    assert db_session.scalar(
-        select(func.count())
-        .select_from(Competition)
-        .where(Competition.id == competition_id)
-    ) == 0
-    assert db_session.scalar(
-        select(func.count())
-        .select_from(FieldEvidence)
-        .where(FieldEvidence.source_id == persisted_source_id)
-    ) == 0
+    assert (
+        db_session.scalar(
+            select(func.count())
+            .select_from(CompetitionSource)
+            .where(CompetitionSource.normalized_url == source_url)
+        )
+        == 0
+    )
+    assert (
+        db_session.scalar(
+            select(func.count()).select_from(Competition).where(Competition.id == competition_id)
+        )
+        == 0
+    )
+    assert (
+        db_session.scalar(
+            select(func.count())
+            .select_from(FieldEvidence)
+            .where(FieldEvidence.source_id == persisted_source_id)
+        )
+        == 0
+    )
 
 
 def test_extraction_persists_unpublished_candidate_and_all_evidence(db_session):
     source_url = "https://events.example.test/2027/extracted"
 
-    summary = persist_extraction_candidate(
-        db_session, _validated_extraction(source_url)
-    )
+    summary = persist_extraction_candidate(db_session, _validated_extraction(source_url))
 
     assert summary.discovered == 1
     assert summary.failed == summary.existing == summary.skipped == 0
@@ -499,55 +494,59 @@ def test_extraction_persistence_retains_duplicate_url_behavior(db_session):
         db_session.scalar(
             select(func.count())
             .select_from(FieldEvidence)
-            .where(FieldEvidence.source_id.in_(
-                select(CompetitionSource.id).where(
-                    CompetitionSource.normalized_url == source_url
+            .where(
+                FieldEvidence.source_id.in_(
+                    select(CompetitionSource.id).where(
+                        CompetitionSource.normalized_url == source_url
+                    )
                 )
-            ))
+            )
         )
         == 2
     )
 
 
-def test_extraction_persistence_rollback_removes_partial_candidate(
-    db_session, monkeypatch
-):
+def test_extraction_persistence_rollback_removes_partial_candidate(db_session, monkeypatch):
     source_url = "https://events.example.test/2027/extracted-rollback"
     original_flush = db_session.flush
     partial_competition_ids = []
 
     def fail_when_evidence_is_pending(objects=None):
-        pending_evidence = [
-            row for row in db_session.new if isinstance(row, FieldEvidence)
-        ]
+        pending_evidence = [row for row in db_session.new if isinstance(row, FieldEvidence)]
         if pending_evidence:
             partial_competition_ids.extend(row.competition_id for row in pending_evidence)
             raise RuntimeError("simulated extracted evidence insert failure")
         return original_flush(objects=objects)
 
     monkeypatch.setattr(db_session, "flush", fail_when_evidence_is_pending)
-    summary = persist_extraction_candidate(
-        db_session, _validated_extraction(source_url)
-    )
+    summary = persist_extraction_candidate(db_session, _validated_extraction(source_url))
 
     assert summary.failed == 1
     assert summary.discovered == summary.existing == 0
     assert partial_competition_ids
     assert all(db_session.get(Competition, item) is None for item in partial_competition_ids)
-    assert db_session.scalar(
-        select(func.count())
-        .select_from(CompetitionSource)
-        .where(CompetitionSource.normalized_url == source_url)
-    ) == 0
-    assert db_session.scalar(
-        select(func.count())
-        .select_from(FieldEvidence)
-        .where(FieldEvidence.source_id.in_(
-            select(CompetitionSource.id).where(
-                CompetitionSource.normalized_url == source_url
+    assert (
+        db_session.scalar(
+            select(func.count())
+            .select_from(CompetitionSource)
+            .where(CompetitionSource.normalized_url == source_url)
+        )
+        == 0
+    )
+    assert (
+        db_session.scalar(
+            select(func.count())
+            .select_from(FieldEvidence)
+            .where(
+                FieldEvidence.source_id.in_(
+                    select(CompetitionSource.id).where(
+                        CompetitionSource.normalized_url == source_url
+                    )
+                )
             )
-        ))
-    ) == 0
+        )
+        == 0
+    )
 
 
 def test_extraction_persistence_keeps_field_scope_filtering(db_session, monkeypatch):
@@ -563,9 +562,7 @@ def test_extraction_persistence_keeps_field_scope_filtering(db_session, monkeypa
 
     monkeypatch.setattr(persistence, "authorize_source_operation", title_only_authorization)
     source_url = "https://events.example.test/2027/extracted-title-only"
-    summary = persist_extraction_candidate(
-        db_session, _validated_extraction(source_url)
-    )
+    summary = persist_extraction_candidate(db_session, _validated_extraction(source_url))
 
     assert summary.discovered == 1
     assert summary.skipped == 1
@@ -598,15 +595,11 @@ def test_repeat_source_urls_are_idempotent(db_session):
     assert summary.existing == 1
     assert summary.failed == 0
     competition_id = db_session.scalar(
-        select(CompetitionSource.competition_id).where(
-            CompetitionSource.normalized_url == url
-        )
+        select(CompetitionSource.competition_id).where(CompetitionSource.normalized_url == url)
     )
     assert db_session.get(Competition, competition_id).title is None
     assert db_session.get(Competition, competition_id).is_published is False
-    matching_sources = select(CompetitionSource.id).where(
-        CompetitionSource.normalized_url == url
-    )
+    matching_sources = select(CompetitionSource.id).where(CompetitionSource.normalized_url == url)
     matching_competitions = select(CompetitionSource.competition_id).where(
         CompetitionSource.normalized_url == url
     )
@@ -817,15 +810,17 @@ def test_accepting_imported_title_evidence_does_not_publish_competition(db_sessi
     )
     assert summary.discovered == 1
     evidence = db_session.scalar(
-        select(FieldEvidence).join(CompetitionSource).where(
+        select(FieldEvidence)
+        .join(CompetitionSource)
+        .where(
             CompetitionSource.normalized_url == source_url,
             FieldEvidence.field_name == "title",
         )
     )
     competition = db_session.scalar(
-        select(Competition).join(CompetitionSource).where(
-            CompetitionSource.normalized_url == source_url
-        )
+        select(Competition)
+        .join(CompetitionSource)
+        .where(CompetitionSource.normalized_url == source_url)
     )
     assert evidence is not None
     assert competition is not None
@@ -836,6 +831,7 @@ def test_accepting_imported_title_evidence_does_not_publish_competition(db_sessi
         evidence.id,
         reviewer=db_session.info["reviewer"],
         commit=False,
+        expected_revision=competition.revision,
     )
 
     db_session.refresh(competition)
@@ -884,9 +880,7 @@ def test_concurrent_ingestion_waits_for_caller_transaction_and_counts_existing(m
 
     source_url = f"https://events.example.test/2027/concurrent-{uuid4().hex}"
     publisher_name = f"Concurrent discovery test {uuid4().hex}"
-    candidate = DiscoveryCandidate(
-        "Concurrent event", source_url, publisher_name
-    )
+    candidate = DiscoveryCandidate("Concurrent event", source_url, publisher_name)
     second_backend_ready = Event()
     second_lock_acquired = Event()
     second_backend_pid = []
@@ -896,9 +890,9 @@ def test_concurrent_ingestion_waits_for_caller_transaction_and_counts_existing(m
     def observe_lock_attempt(session, normalized_url):
         is_second_attempt = capture_second_backend.is_set() and normalized_url == source_url
         if is_second_attempt:
-            backend_pid = session.connection().exec_driver_sql(
-                "SELECT pg_backend_pid()"
-            ).scalar_one()
+            backend_pid = (
+                session.connection().exec_driver_sql("SELECT pg_backend_pid()").scalar_one()
+            )
             second_backend_pid.append(backend_pid)
             second_backend_ready.set()
         original_acquire_lock(session, normalized_url)
@@ -911,9 +905,7 @@ def test_concurrent_ingestion_waits_for_caller_transaction_and_counts_existing(m
     worker_future = None
     executor = ThreadPoolExecutor(max_workers=1)
     try:
-        first_summary = persist_candidates(
-            caller_session, [candidate], {"example.test"}
-        )
+        first_summary = persist_candidates(caller_session, [candidate], {"example.test"})
         assert first_summary.discovered == 1
         assert first_summary.failed == 0
 
@@ -922,9 +914,7 @@ def test_concurrent_ingestion_waits_for_caller_transaction_and_counts_existing(m
                 # Bound the lock wait in case the test fails before it can
                 # observe pg_stat_activity and release the first transaction.
                 worker_session.execute(text("SET LOCAL lock_timeout = '10s'"))
-                return persist_candidates(
-                    worker_session, [candidate], {"example.test"}
-                )
+                return persist_candidates(worker_session, [candidate], {"example.test"})
 
         capture_second_backend.set()
         worker_future = executor.submit(ingest_with_separate_session)
@@ -985,13 +975,8 @@ def test_concurrent_ingestion_waits_for_caller_transaction_and_counts_existing(m
     finally:
         if caller_transaction.is_active:
             caller_transaction.rollback()
-        if worker_future is not None:
-            try:
-                worker_future.result(timeout=12)
-            except Exception:
-                pass
-        executor.shutdown(wait=True, cancel_futures=True)
         caller_session.close()
+        finish_persistence_worker(executor, worker_future)
 
         # The two worker transactions commit independently, so remove only this
         # test's uniquely named records after assertions or failure.
@@ -1017,9 +1002,7 @@ def test_concurrent_ingestion_waits_for_caller_transaction_and_counts_existing(m
 
 def test_persistence_requires_postgresql_for_advisory_locking():
     non_postgres_session = SimpleNamespace(
-        get_bind=lambda: SimpleNamespace(
-            dialect=SimpleNamespace(name="sqlite")
-        )
+        get_bind=lambda: SimpleNamespace(dialect=SimpleNamespace(name="sqlite"))
     )
 
     with pytest.raises(RuntimeError, match="requires PostgreSQL"):
@@ -1043,16 +1026,11 @@ def test_existing_source_url_on_another_competition_is_not_duplicated(db_session
         )
     )
     db_session.flush()
-    competition_count_before = db_session.scalar(
-        select(func.count()).select_from(Competition)
-    )
+    competition_count_before = db_session.scalar(select(func.count()).select_from(Competition))
     source_count_before = db_session.scalar(
         select(func.count())
         .select_from(CompetitionSource)
-        .where(
-            CompetitionSource.normalized_url
-            == "https://events.example.test/2027/existing"
-        )
+        .where(CompetitionSource.normalized_url == "https://events.example.test/2027/existing")
     )
 
     summary = persist_candidates(
@@ -1070,17 +1048,13 @@ def test_existing_source_url_on_another_competition_is_not_duplicated(db_session
     assert summary.existing == 1
     assert summary.discovered == 0
     assert (
-        db_session.scalar(select(func.count()).select_from(Competition))
-        == competition_count_before
+        db_session.scalar(select(func.count()).select_from(Competition)) == competition_count_before
     )
     assert (
         db_session.scalar(
             select(func.count())
             .select_from(CompetitionSource)
-            .where(
-                CompetitionSource.normalized_url
-                == "https://events.example.test/2027/existing"
-            )
+            .where(CompetitionSource.normalized_url == "https://events.example.test/2027/existing")
         )
         == source_count_before
     )
@@ -1119,11 +1093,14 @@ def test_existing_source_with_conflicting_registry_identity_is_not_reused(db_ses
     assert summary.discovered == 0
     db_session.refresh(existing_source)
     assert existing_source.registry_source_id == "different-trusted-source"
-    assert db_session.scalar(
-        select(func.count())
-        .select_from(CompetitionSource)
-        .where(CompetitionSource.normalized_url == source_url)
-    ) == 1
+    assert (
+        db_session.scalar(
+            select(func.count())
+            .select_from(CompetitionSource)
+            .where(CompetitionSource.normalized_url == source_url)
+        )
+        == 1
+    )
 
 
 def _add_existing_source(db_session, source_url, registry_source_id):
@@ -1185,23 +1162,22 @@ def test_matching_and_null_source_rows_are_deduplicated_without_backfill(db_sess
     db_session.refresh(legacy_null)
     assert matching.registry_source_id == trusted_id
     assert legacy_null.registry_source_id is None
-    assert db_session.scalar(
-        select(func.count())
-        .select_from(CompetitionSource)
-        .where(CompetitionSource.normalized_url == source_url)
-    ) == 2
+    assert (
+        db_session.scalar(
+            select(func.count())
+            .select_from(CompetitionSource)
+            .where(CompetitionSource.normalized_url == source_url)
+        )
+        == 2
+    )
 
 
 def test_conflict_in_later_matching_url_row_fails_candidate_without_writes(db_session):
     source_url = f"https://events.example.test/2027/later-conflict-{uuid4().hex}"
     trusted_id = "synthetic-test-source:Example Events"
     _, matching_first = _add_existing_source(db_session, source_url, trusted_id)
-    _, conflicting_second = _add_existing_source(
-        db_session, source_url, "different-trusted-source"
-    )
-    competition_count_before = db_session.scalar(
-        select(func.count()).select_from(Competition)
-    )
+    _, conflicting_second = _add_existing_source(db_session, source_url, "different-trusted-source")
+    competition_count_before = db_session.scalar(select(func.count()).select_from(Competition))
     source_count_before = db_session.scalar(
         select(func.count())
         .select_from(CompetitionSource)
@@ -1222,22 +1198,28 @@ def test_conflict_in_later_matching_url_row_fails_candidate_without_writes(db_se
     assert db_session.scalar(select(func.count()).select_from(Competition)) == (
         competition_count_before
     )
-    assert db_session.scalar(
-        select(func.count())
-        .select_from(CompetitionSource)
-        .where(CompetitionSource.normalized_url == source_url)
-    ) == source_count_before
-    assert db_session.scalar(
-        select(func.count())
-        .select_from(FieldEvidence)
-        .where(
-            FieldEvidence.source_id.in_(
-                select(CompetitionSource.id).where(
-                    CompetitionSource.normalized_url == source_url
+    assert (
+        db_session.scalar(
+            select(func.count())
+            .select_from(CompetitionSource)
+            .where(CompetitionSource.normalized_url == source_url)
+        )
+        == source_count_before
+    )
+    assert (
+        db_session.scalar(
+            select(func.count())
+            .select_from(FieldEvidence)
+            .where(
+                FieldEvidence.source_id.in_(
+                    select(CompetitionSource.id).where(
+                        CompetitionSource.normalized_url == source_url
+                    )
                 )
             )
         )
-    ) == 0
+        == 0
+    )
 
 
 def test_conflicting_candidate_does_not_prevent_later_batch_candidate(db_session):
@@ -1255,21 +1237,27 @@ def test_conflicting_candidate_does_not_prevent_later_batch_candidate(db_session
     )
 
     assert (summary.failed, summary.discovered, summary.existing) == (1, 1, 0)
-    assert db_session.scalar(
-        select(func.count())
-        .select_from(CompetitionSource)
-        .where(CompetitionSource.normalized_url == conflict_url)
-    ) == 1
+    assert (
+        db_session.scalar(
+            select(func.count())
+            .select_from(CompetitionSource)
+            .where(CompetitionSource.normalized_url == conflict_url)
+        )
+        == 1
+    )
     successful_source = db_session.scalar(
         select(CompetitionSource).where(CompetitionSource.normalized_url == success_url)
     )
     assert successful_source is not None
     assert successful_source.registry_source_id == "synthetic-test-source:Example Events"
-    assert db_session.scalar(
-        select(func.count())
-        .select_from(FieldEvidence)
-        .where(FieldEvidence.source_id == successful_source.id)
-    ) == 1
+    assert (
+        db_session.scalar(
+            select(func.count())
+            .select_from(FieldEvidence)
+            .where(FieldEvidence.source_id == successful_source.id)
+        )
+        == 1
+    )
 
 
 def test_concurrent_same_url_different_registry_id_fails_second_candidate(
@@ -1357,16 +1345,18 @@ def test_concurrent_same_url_different_registry_id_fails_second_candidate(
         )
         with SessionLocal() as verification_session:
             sources = verification_session.scalars(
-                select(CompetitionSource).where(
-                    CompetitionSource.normalized_url == source_url
-                )
+                select(CompetitionSource).where(CompetitionSource.normalized_url == source_url)
             ).all()
             evidence_count = verification_session.scalar(
                 select(func.count())
                 .select_from(FieldEvidence)
-                .where(FieldEvidence.source_id.in_(select(CompetitionSource.id).where(
-                    CompetitionSource.normalized_url == source_url
-                )))
+                .where(
+                    FieldEvidence.source_id.in_(
+                        select(CompetitionSource.id).where(
+                            CompetitionSource.normalized_url == source_url
+                        )
+                    )
+                )
             )
         assert len(sources) == 1
         assert sources[0].registry_source_id == first_registry_id
@@ -1374,13 +1364,8 @@ def test_concurrent_same_url_different_registry_id_fails_second_candidate(
     finally:
         if caller_transaction.is_active:
             caller_transaction.rollback()
-        if worker_future is not None:
-            try:
-                worker_future.result(timeout=12)
-            except Exception:
-                pass
-        executor.shutdown(wait=True, cancel_futures=True)
         caller_session.close()
+        finish_persistence_worker(executor, worker_future)
 
         with SessionLocal.begin() as cleanup_session:
             matching_competitions = select(CompetitionSource.competition_id).where(
@@ -1499,22 +1484,28 @@ def test_failed_candidate_rolls_back_its_rows_and_continues(db_session, monkeypa
     assert summary.existing == 0
     assert len(failed_competition_ids) == 1
     assert db_session.get(Competition, failed_competition_ids[0]) is None
-    assert db_session.scalar(
-        select(func.count())
-        .select_from(CompetitionSource)
-        .where(CompetitionSource.normalized_url == failure_url)
-    ) == 0
-    assert db_session.scalar(
-        select(func.count())
-        .select_from(FieldEvidence)
-        .where(
-            FieldEvidence.source_id.in_(
-                select(CompetitionSource.id).where(
-                    CompetitionSource.normalized_url == failure_url
+    assert (
+        db_session.scalar(
+            select(func.count())
+            .select_from(CompetitionSource)
+            .where(CompetitionSource.normalized_url == failure_url)
+        )
+        == 0
+    )
+    assert (
+        db_session.scalar(
+            select(func.count())
+            .select_from(FieldEvidence)
+            .where(
+                FieldEvidence.source_id.in_(
+                    select(CompetitionSource.id).where(
+                        CompetitionSource.normalized_url == failure_url
+                    )
                 )
             )
         )
-    ) == 0
+        == 0
+    )
     success_competition_id = db_session.scalar(
         select(CompetitionSource.competition_id).where(
             CompetitionSource.normalized_url == success_url
@@ -1532,9 +1523,7 @@ def test_failed_candidate_rolls_back_its_rows_and_continues(db_session, monkeypa
     success_evidence = db_session.scalar(
         select(FieldEvidence).where(
             FieldEvidence.source_id.in_(
-                select(CompetitionSource.id).where(
-                    CompetitionSource.normalized_url == success_url
-                )
+                select(CompetitionSource.id).where(CompetitionSource.normalized_url == success_url)
             )
         )
     )
