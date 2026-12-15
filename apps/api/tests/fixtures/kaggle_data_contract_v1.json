@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "fixtures": [
+    {
+      "fixture_id": "valid-listing-with-ref",
+      "response": {"competitions": [{"title": "Open Data Sprint", "url": "https://www.kaggle.com/competitions/open-data-sprint", "ref": "open-data-sprint", "deadline": "ignored by adapter"}]},
+      "expected": {"candidates": [{"title": "Open Data Sprint", "source_url": "https://www.kaggle.com/competitions/open-data-sprint", "external_id": "open-data-sprint", "publisher_name": "Kaggle", "source_kind": "aggregator"}], "listing_failures": []}
+    },
+    {
+      "fixture_id": "valid-listing-without-optional-ref",
+      "response": {"competitions": [{"title": "Climate Build", "url": "https://www.kaggle.com/competitions/climate-build"}]},
+      "expected": {"candidates": [{"title": "Climate Build", "source_url": "https://www.kaggle.com/competitions/climate-build", "external_id": null, "publisher_name": "Kaggle", "source_kind": "aggregator"}], "listing_failures": []}
+    },
+    {
+      "fixture_id": "missing-required-title-and-url",
+      "response": {"competitions": [{"url": "https://www.kaggle.com/competitions/no-title", "ref": "no-title"}, {"title": "No URL", "ref": "no-url"}, {"title": "   ", "url": "https://www.kaggle.com/competitions/blank-title"}]},
+      "expected": {"candidates": [], "listing_failures": ["missing_required", "missing_required", "missing_required"]}
+    },
+    {
+      "fixture_id": "malformed-page-response",
+      "response": {"competitions": "not-a-list"},
+      "expected": {"response_error": "malformed_response"}
+    },
+    {
+      "fixture_id": "duplicate-listings-remain-mapped",
+      "response": {"competitions": [{"title": "Repeat Event", "url": "https://www.kaggle.com/competitions/repeat-event", "ref": "repeat-event"}, {"title": "Repeat Event", "url": "https://www.kaggle.com/competitions/repeat-event", "ref": "repeat-event"}]},
+      "expected": {"candidates": [{"title": "Repeat Event", "source_url": "https://www.kaggle.com/competitions/repeat-event", "external_id": "repeat-event", "publisher_name": "Kaggle", "source_kind": "aggregator"}, {"title": "Repeat Event", "source_url": "https://www.kaggle.com/competitions/repeat-event", "external_id": "repeat-event", "publisher_name": "Kaggle", "source_kind": "aggregator"}], "listing_failures": []}
+    },
+    {
+      "fixture_id": "unexpected-required-and-optional-types",
+      "response": {"competitions": [{"title": 42, "url": "https://www.kaggle.com/competitions/bad-title"}, {"title": "Bad URL type", "url": 42}, {"title": "Optional ref type", "url": "https://www.kaggle.com/competitions/optional-ref", "ref": {"unexpected": true}}]},
+      "expected": {"candidates": [{"title": "Optional ref type", "source_url": "https://www.kaggle.com/competitions/optional-ref", "external_id": null, "publisher_name": "Kaggle", "source_kind": "aggregator"}], "listing_failures": ["invalid_type", "invalid_type"], "optional_field_issue_count": 1}
+    },
+    {
+      "fixture_id": "unsafe-and-invalid-urls",
+      "response": {"competitions": [{"title": "External host", "url": "https://evil.example/competitions/event"}, {"title": "Private address", "url": "https://127.0.0.1/competitions/event"}, {"title": "Credential URL", "url": "https://user:pass@www.kaggle.com/competitions/event"}, {"title": "HTTP URL", "url": "http://www.kaggle.com/competitions/event"}, {"title": "Malformed URL", "url": "https://www.kaggle.com:bad/competitions/event"}]},
+      "expected": {"candidates": [], "listing_failures": ["unsafe_url", "unsafe_url", "unsafe_url", "unsafe_url", "unsafe_url"]}
+    },
+    {
+      "fixture_id": "optional-ref-invalid-but-listing-retained",
+      "response": {"competitions": [{"title": "Retained Event", "url": "https://www.kaggle.com/competitions/retained-event", "ref": " "}]},
+      "expected": {"candidates": [{"title": "Retained Event", "source_url": "https://www.kaggle.com/competitions/retained-event", "external_id": null, "publisher_name": "Kaggle", "source_kind": "aggregator"}], "listing_failures": [], "optional_field_issue_count": 1}
+    }
+  ]
+}

@@ -43,6 +43,67 @@ class KaggleDiscoveryBatch:
     registry_source_id: str
 
 
+@dataclass(frozen=True, slots=True)
+class KaggleListingMapping:
+    """Pure mapping outcome shared by the adapter and offline contract benchmark."""
+
+    candidate: DiscoveryCandidate | None
+    failure_category: str | None = None
+    optional_field_issues: tuple[str, ...] = ()
+
+
+def map_kaggle_listing(row: Any) -> KaggleListingMapping:
+    """Map the adapter's three source fields without authorization or client access."""
+    title = getattr(row, "title", None)
+    event_url = getattr(row, "url", None)
+    external_id = getattr(row, "ref", None)
+    if title is None or title == "" or event_url is None or event_url == "":
+        return KaggleListingMapping(None, "missing_required")
+    if not isinstance(title, str) or not isinstance(event_url, str):
+        return KaggleListingMapping(None, "invalid_type")
+    if not title.strip() or not event_url.strip():
+        return KaggleListingMapping(None, "missing_required")
+    try:
+        validate_source_url(event_url, KAGGLE_ALLOWED_HOSTS)
+    except UnsafeSourceUrl:
+        return KaggleListingMapping(None, "unsafe_url")
+    optional_issues = ()
+    if external_id is not None and (not isinstance(external_id, str) or not external_id.strip()):
+        external_id = None
+        optional_issues = ("invalid_external_id",)
+    candidate = DiscoveryCandidate(
+        title=title,
+        source_url=event_url,
+        publisher_name=KAGGLE_PUBLISHER_NAME,
+        source_kind="aggregator",
+        external_id=external_id,
+    )
+    return KaggleListingMapping(candidate, optional_field_issues=optional_issues)
+
+
+def map_kaggle_listings(
+    rows: object,
+    *,
+    max_candidates: int | None = None,
+) -> tuple[tuple[DiscoveryCandidate, ...], tuple[str, ...], int]:
+    """Map one official-client page; malformed page shape remains an explicit failure."""
+    if not isinstance(rows, (list, tuple)):
+        raise KaggleMalformedResponseError("Kaggle returned a malformed competition list")
+    candidates = []
+    failures = []
+    invalid_optional_count = 0
+    for row in rows:
+        if max_candidates is not None and len(candidates) >= max_candidates:
+            break
+        result = map_kaggle_listing(row)
+        invalid_optional_count += len(result.optional_field_issues)
+        if result.candidate is None:
+            failures.append(result.failure_category or "invalid_type")
+        else:
+            candidates.append(result.candidate)
+    return tuple(candidates), tuple(failures), invalid_optional_count
+
+
 def _response_status(exc: Exception) -> int | None:
     response = getattr(exc, "response", None)
     status = getattr(response, "status_code", None)
@@ -168,43 +229,11 @@ class KaggleDiscoveryAdapter:
                 raise _raise_api_error(exc) from exc
             pages_fetched += 1
             rows = getattr(response, "competitions", None)
-            if not isinstance(rows, (list, tuple)):
-                raise KaggleMalformedResponseError(
-                    "Kaggle returned a malformed competition list"
-                )
+            page_candidates, page_failures, _ = map_kaggle_listings(rows, max_candidates=remaining)
+            skipped += len(page_failures)
             if not rows:
                 break
-
-            for row in rows:
-                if len(candidates) >= self.result_limit:
-                    break
-                title = getattr(row, "title", None)
-                event_url = getattr(row, "url", None)
-                external_id = getattr(row, "ref", None)
-                if not isinstance(title, str) or not title.strip():
-                    skipped += 1
-                    continue
-                if not isinstance(event_url, str) or not event_url.strip():
-                    skipped += 1
-                    continue
-                try:
-                    validate_source_url(event_url, KAGGLE_ALLOWED_HOSTS)
-                except UnsafeSourceUrl:
-                    skipped += 1
-                    continue
-                if external_id is not None and (
-                    not isinstance(external_id, str) or not external_id.strip()
-                ):
-                    external_id = None
-                candidates.append(
-                    DiscoveryCandidate(
-                        title=title,
-                        source_url=event_url,
-                        publisher_name=KAGGLE_PUBLISHER_NAME,
-                        source_kind="aggregator",
-                        external_id=external_id,
-                    )
-                )
+            candidates.extend(page_candidates)
 
             next_token = getattr(response, "next_page_token", None)
             if next_token is None or next_token == "" or len(candidates) >= self.result_limit:
