@@ -19,6 +19,30 @@ from app.review import service as review_service
 from app.review.service import ReviewError
 
 
+def test_discovery_queue_returns_reviewed_and_unpublished_context(admin_api_client):
+    client, _ = admin_api_client
+    session = MagicMock(spec=Session)
+    session.scalars.return_value.all.return_value = [SimpleNamespace(
+        id=5, title=None, revision=7, publication_state="unpublished"
+    )]
+    app.dependency_overrides[get_db] = lambda: session
+    response = client.get("/api/v1/admin/evidence/competitions")
+    assert response.status_code == 200
+    assert response.json() == {"items": [{"id": 5, "title": None,
+        "revision": 7, "publication_state": "unpublished"}], "has_more": False}
+    session.commit.assert_not_called()
+
+
+def test_discovery_detail_routes_to_existing_review_service(admin_api_client, monkeypatch):
+    client, _ = admin_api_client
+    monkeypatch.setattr(review_router, "get_competition_detail", lambda *_: {
+        "competition": {"id": 5, "revision": 7}, "sources": []
+    })
+    response = client.get("/api/v1/admin/evidence/competitions/5")
+    assert response.status_code == 200
+    assert response.json()["competition"]["revision"] == 7
+
+
 def test_accept_endpoint_without_revision_fails_closed(admin_api_client):
     client, _ = admin_api_client
     session = MagicMock(spec=Session)
@@ -131,6 +155,44 @@ def test_admin_can_inspect_evidence_context_and_audit(monkeypatch, admin_api_cli
     assert response.json()["competition"]["is_published"] is False
     assert response.json()["source"]["registry_source_id"] == "trusted-source"
     assert response.json()["review_events"][0]["action"] == "accepted"
+
+
+def test_review_detail_exposes_revision_for_acceptance(monkeypatch, admin_api_client):
+    from app.models import Competition
+
+    competition = Competition(
+        id=5, title="Reviewed event", revision=7,
+        is_published=False, publication_state="unpublished",
+    )
+    evidence = FieldEvidence(id=12, competition_id=5, source_id=9)
+    session = MagicMock(spec=Session)
+    session.get.side_effect = lambda model, identity: (
+        evidence if model is FieldEvidence else competition
+    )
+    session.scalars.return_value.all.return_value = []
+    detail = review_service.get_competition_detail(session, 5)
+    assert detail["competition"]["revision"] == 7
+    assert detail["competition"]["publication_state"] == "unpublished"
+    # Exercise the actual evidence detail service and HTTP serialization.
+    detail["sources"] = [{
+        "id": 9, "source_url": "https://example.test/event", "evidence": [{
+            "id": 12, "field_name": "title", "field_key": "",
+            "category_name": None, "category_slug": None,
+            "observed_value": {"title": "Reviewed event"},
+            "evidence_excerpt": "Reviewed event", "confidence": None,
+            "observed_at": datetime(2026, 1, 1, tzinfo=UTC),
+            "review_state": "candidate", "reviewed_at": None,
+        }],
+    }]
+    monkeypatch.setattr(review_service, "get_competition_detail", lambda *_: detail)
+    app.dependency_overrides[get_db] = lambda: session
+    client, _ = admin_api_client
+    response = client.get("/api/v1/admin/evidence/12")
+    assert response.status_code == 200
+    assert response.json()["competition"]["revision"] == 7
+    assert response.json()["competition"]["publication_state"] == "unpublished"
+    session.commit.assert_not_called()
+    session.flush.assert_not_called()
 
 
 def test_evidence_detail_service_combines_context_without_database_access(monkeypatch):
@@ -300,3 +362,146 @@ def test_registry_errors_map_to_server_or_authorization_status(
         assert response.json()["detail"] == "Evidence review authorization registry is unavailable"
     else:
         assert response.json()["detail"] == registry_error
+
+
+def test_duplicate_queue_and_detail_are_admin_protected_service_reads(
+    monkeypatch, admin_api_client
+):
+    client, _admin = admin_api_client
+    session = MagicMock(spec=Session)
+    app.dependency_overrides[get_db] = lambda: session
+    monkeypatch.setattr(review_router.duplicates, "pending_candidates", lambda db, **kw: {
+        "items": [{"competition_a_id": 3, "competition_b_id": 9}], "has_more": False
+    })
+    monkeypatch.setattr(review_router.duplicates, "candidate_detail", lambda db, **kw: {
+        "candidate": {"matching_signals": {"official_domain": True}},
+        "competitions": [{"id": 3}, {"id": 9}], "history": [],
+    })
+    queue = client.get("/api/v1/admin/duplicates?limit=10&offset=0")
+    detail = client.get("/api/v1/admin/duplicates/3/9")
+    assert queue.status_code == detail.status_code == 200
+    assert queue.json()["items"][0]["competition_b_id"] == 9
+    assert detail.json()["candidate"]["matching_signals"]["official_domain"] is True
+    session.commit.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "method,path,body",
+    [
+        ("get", "/api/v1/admin/duplicates", None),
+        ("get", "/api/v1/admin/duplicates/3/9", None),
+        ("post", "/api/v1/admin/duplicates/3/9/decision", {
+            "action": "confirmed_distinct", "reason": "different events",
+            "expected_a_revision": 4, "expected_b_revision": 7,
+        }),
+        ("post", "/api/v1/admin/duplicates/events/00000000-0000-0000-0000-000000000001/reverse", {
+            "reason": "reverse", "expected_a_revision": 5, "expected_b_revision": 8,
+        }),
+    ],
+)
+@pytest.mark.parametrize("access,status_code", [("anonymous", 401), ("non_admin", 403)])
+def test_duplicate_routes_require_active_admin(
+    admin_api_client, method, path, body, access, status_code
+):
+    client, _admin = admin_api_client
+    if access == "anonymous":
+        def anonymous_user():
+            raise HTTPException(status_code=401, detail="Authentication required")
+        app.dependency_overrides[get_current_user] = anonymous_user
+    else:
+        user = User(id=uuid4(), email="non-admin@example.test", is_active=True, is_admin=False)
+        app.dependency_overrides[get_current_user] = lambda: user
+    response = (
+        getattr(client, method)(path, json=body)
+        if body is not None
+        else getattr(client, method)(path)
+    )
+    assert response.status_code == status_code
+
+
+def test_duplicate_decision_requires_canonical_selection_before_service(
+    monkeypatch, admin_api_client
+):
+    client, _admin = admin_api_client
+    called = []
+    monkeypatch.setattr(review_router.duplicates, "decide", lambda *_a, **_k: called.append(True))
+    response = client.post("/api/v1/admin/duplicates/3/9/decision", json={
+        "action": "confirmed_same", "reason": "same opportunity",
+        "expected_a_revision": 4, "expected_b_revision": 7,
+    })
+    assert response.status_code == 422
+    assert called == []
+
+
+@pytest.mark.parametrize(
+    "action,canonical_id",
+    [("confirmed_distinct", None), ("confirmed_same", 9)],
+)
+def test_duplicate_decision_forwards_both_revisions_and_selected_survivor(
+    monkeypatch, admin_api_client, action, canonical_id
+):
+    client, admin = admin_api_client
+    session = MagicMock(spec=Session)
+    app.dependency_overrides[get_db] = lambda: session
+    observed = {}
+    event = SimpleNamespace(id=uuid4(), action=action)
+    def decide(db, **kwargs):
+        observed.update(db=db, **kwargs)
+        return event
+    monkeypatch.setattr(review_router.duplicates, "decide", decide)
+    body = {
+        "action": action,
+        "reason": "reviewed source identity and dates",
+        "expected_a_revision": 4,
+        "expected_b_revision": 7,
+    }
+    if canonical_id is not None:
+        body["canonical_competition_id"] = canonical_id
+    response = client.post("/api/v1/admin/duplicates/3/9/decision", json=body)
+    assert response.status_code == 200
+    assert observed["admin"] is admin
+    assert observed["expected_a"] == 4 and observed["expected_b"] == 7
+    assert observed["canonical_id"] == canonical_id
+    session.commit.assert_called_once()
+
+
+def test_duplicate_stale_conflict_rolls_back_without_retry(monkeypatch, admin_api_client):
+    client, _admin = admin_api_client
+    session = MagicMock(spec=Session)
+    app.dependency_overrides[get_db] = lambda: session
+    calls = []
+    def stale(*_args, **_kwargs):
+        calls.append(True)
+        raise review_router.duplicates.DuplicateConflict(
+            "one or both competition revisions are stale"
+        )
+    monkeypatch.setattr(review_router.duplicates, "decide", stale)
+    response = client.post("/api/v1/admin/duplicates/3/9/decision", json={
+        "action": "confirmed_same", "reason": "same", "expected_a_revision": 4,
+        "expected_b_revision": 7, "canonical_competition_id": 9,
+    })
+    assert response.status_code == 409
+    assert calls == [True]
+    session.rollback.assert_called_once()
+    session.commit.assert_not_called()
+
+
+def test_duplicate_reversal_forwards_revisions_and_commits(monkeypatch, admin_api_client):
+    client, admin = admin_api_client
+    session = MagicMock(spec=Session)
+    app.dependency_overrides[get_db] = lambda: session
+    observed = {}
+    event_id = uuid4()
+    event = SimpleNamespace(id=uuid4(), action="reversed")
+    def reverse(db, **kwargs):
+        observed.update(db=db, **kwargs)
+        return event
+    monkeypatch.setattr(review_router.duplicates, "reverse", reverse)
+    response = client.post(f"/api/v1/admin/duplicates/events/{event_id}/reverse", json={
+        "reason": "restore separate listings", "expected_a_revision": 5,
+        "expected_b_revision": 8,
+    })
+    assert response.status_code == 200
+    assert observed["event_id"] == event_id and observed["admin"] is admin
+    assert observed["expected_a"] == 5 and observed["expected_b"] == 8
+    session.commit.assert_called_once()

@@ -261,6 +261,8 @@ def test_model_and_frozen_migration_postgres_ddl_match():
 
     for model in (CompetitionChangeRequest, CompetitionChangeEvent):
         compiled = str(CreateTable(model.__table__).compile(dialect=postgresql.dialect()))
+        # Compare the historical table definition before the later action extension.
+        compiled = compiled.replace("'restore', 'review'", "'restore'")
         assert normalize(compiled) in [normalize(value) for value in sql]
     assert any("CASE WHEN is_published" in value for value in sql)
     assert Competition.__table__.c.revision.nullable is False
@@ -400,24 +402,73 @@ def test_existing_submission_approval_enters_context_before_submission_lock(
     session.rollback.assert_called_once()
 
 
-def test_migration_parent_is_the_previous_unique_head():
+def test_complete_migration_graph_has_one_expected_linear_head():
     directory = Path(__file__).parents[1] / "migrations/versions"
-    revisions, parents = set(), set()
-    for path in directory.glob("*.py"):
-        if path.name.startswith("e4f72a9c610b"):
+    from alembic.script import ScriptDirectory
+
+    script = ScriptDirectory(dir=str(directory.parent))
+    assert script.get_heads() == ["a619d34e7b20"]
+    assert script.get_revision("a619d34e7b20").down_revision == "f5a83b0d721c"
+    assert script.get_revision("f5a83b0d721c").down_revision == "e4f72a9c610b"
+    assert script.get_revision("e4f72a9c610b").down_revision == "d3a91b6f47c2"
+
+    revisions = list(script.walk_revisions())
+    children = {}
+    for revision in revisions:
+        parents = revision.down_revision
+        if parents is None:
             continue
-        for node in ast.parse(path.read_text()).body:
-            if isinstance(node, ast.AnnAssign):
-                name = node.target.id
-            elif isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
-                name = node.targets[0].id
-            else:
-                continue
-            if name in {"revision", "down_revision"}:
-                value = ast.literal_eval(node.value)
-                if value is not None:
-                    (revisions if name == "revision" else parents).add(value)
-    assert revisions - parents == {"d3a91b6f47c2"}
+        parents = (parents,) if isinstance(parents, str) else parents
+        assert len(parents) == 1, "the current migration history is expected to remain linear"
+        for parent in parents:
+            assert script.get_revision(parent) is not None
+            children[parent] = children.get(parent, 0) + 1
+        dependencies = revision.dependencies
+        if dependencies:
+            dependencies = (dependencies,) if isinstance(dependencies, str) else dependencies
+            for dependency in dependencies:
+                assert script.get_revision(dependency) is not None
+    assert all(count == 1 for count in children.values())
+
+
+def _write_test_revision(directory, revision, *, parent=None, dependency=None):
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{revision}.py"
+    path.write_text(
+        f"revision = {revision!r}\n"
+        f"down_revision = {parent!r}\n"
+        "branch_labels = None\n"
+        f"depends_on = {dependency!r}\n"
+        "def upgrade(): pass\n"
+        "def downgrade(): pass\n"
+    )
+
+
+def test_migration_graph_validation_exposes_multiple_heads(tmp_path):
+    from alembic.script import ScriptDirectory
+
+    versions = tmp_path / "versions"
+    _write_test_revision(versions, "a1", parent=None)
+    _write_test_revision(versions, "a2", parent="a1")
+    _write_test_revision(versions, "a3", parent="a1")
+    assert set(ScriptDirectory(dir=str(tmp_path)).get_heads()) == {"a2", "a3"}
+
+
+def test_migration_graph_validation_rejects_missing_parent(tmp_path):
+    from alembic.script import ScriptDirectory
+
+    _write_test_revision(tmp_path / "versions", "a1", parent="deadbeef")
+    with pytest.warns(UserWarning, match="referenced.*not present"):
+        with pytest.raises(KeyError):
+            ScriptDirectory(dir=str(tmp_path)).get_heads()
+
+
+def test_migration_graph_validation_rejects_missing_dependency(tmp_path):
+    from alembic.script import ScriptDirectory
+
+    _write_test_revision(tmp_path / "versions", "a1", dependency="deadbeef")
+    with pytest.raises(KeyError):
+        ScriptDirectory(dir=str(tmp_path)).get_heads()
 
 
 @pytest.mark.parametrize("published, expected", [(True, "published"), (False, "unpublished")])
@@ -619,8 +670,6 @@ def test_caller_managed_approval_failure_does_not_rollback_outer(write_setup, mo
     session.rollback.assert_not_called()
 
 
-
-
 def test_resolve_a_then_change_b_cannot_commit():
     with Session() as session:
         a = Competition(id=1, title="original", revision=0)
@@ -766,17 +815,21 @@ def test_approval_between_helpers_has_no_write_permission(
     monkeypatch.setattr(session, "add", lambda *_: None)  # Substitute storage of new source.
     monkeypatch.setattr(session, "scalars", lambda *_: MagicMock(all=lambda: [SimpleNamespace(
         source_kind="organizer", organizer_submission_id=9)]))
+
     def record(*args, **kwargs):
         if unexpected:
             competition.description = "outside publication"
+
     monkeypatch.setattr(service, "_record_approval_event", record)
     competition.publication_state = "unpublished"
     competition.is_published = False
     session.flush()  # Fixture setup, before approval.
     flushed.clear()
+
     def approve():
         return service.approve_submission(session, submission_id=9, reviewer=reviewer,
             existing_competition_id=1, existing_organizer_id=1, expected_revision=0, commit=False)
+
     if unexpected:
         with pytest.raises(service.SubmissionStateConflictError, match="unscoped"):
             approve()
@@ -821,12 +874,14 @@ def test_injected_mutation_during_exact_assignment_rejected(real_event_context, 
     from sqlalchemy import event
 
     session, a, b, flushed = real_event_context
+
     def inject(target, value, oldvalue, initiator):
         if target is a and value == "legitimate":
             if other_object:
                 b.title = "injected"
             else:
                 a.description = "injected"
+
     event.listen(Competition.title, "set", inject)
     try:
         with pytest.raises(writes.CanonicalMutationError):
@@ -858,26 +913,32 @@ def test_category_removal_declares_exact_rows(real_event_context, monkeypatch, i
     for value in (link, evidence):
         make_transient_to_detached(value)
         session.add(value)
+
     def scalar(statement, **kwargs):
         model = statement.column_descriptions[0]["entity"]
         return {Competition: a, Category: category, CompetitionCategory: link,
                 User: reviewer}[model]
+
     monkeypatch.setattr(session, "scalar", scalar)
     monkeypatch.setattr(session, "scalars", lambda *_: MagicMock(all=lambda: [evidence]))
     original_add = session.add
+
     def add(value, **kwargs):
         if isinstance(value, EvidenceReviewEvent):
             if inject:
                 b.title = "unrelated"
             return  # SQL-free stand-in for audit record insertion only.
         original_add(value, **kwargs)
+
     monkeypatch.setattr(session, "add", add)
     deleted = []
+
     def consume_deletes(s, context, instances):
         # Runs after the real security listener. No database connection.
         for value in list(s.deleted):
             deleted.append(value)
             s.expunge(value)
+
     event.listen(session, "before_flush", consume_deletes)
     if inject:
         with pytest.raises(writes.CanonicalMutationError, match="unscoped"):
@@ -892,7 +953,6 @@ def test_category_removal_declares_exact_rows(real_event_context, monkeypatch, i
         assert a.revision == 1 and b.title == "other"
         assert session.in_transaction()
         session.rollback()
-
 
 
 def test_real_session_stale_revision_and_scope_cleanup(real_event_context):
@@ -953,12 +1013,15 @@ def test_new_approval_initial_insert_is_explicit(
     monkeypatch.setattr(session, "scalars", lambda *_: MagicMock(all=lambda: [SimpleNamespace(
         source_kind="organizer", organizer_submission_id=9)]))
     original_add = session.add
+
     def add(value, **kwargs):
         if isinstance(value, Competition):
             original_add(value, **kwargs)
         # SQL-free stand-in for ancillary source/audit insertion, not canonical writes.
+
     monkeypatch.setattr(session, "add", add)
     inserted = []
+
     def consume_insert(s, context, instances):
         # After the actual security listener; stand in for INSERT/RETURNING only.
         for value in list(s.new):
@@ -969,8 +1032,10 @@ def test_new_approval_initial_insert_is_explicit(
             make_transient_to_detached(value)
             original_add(value)
             s.target = value
+
     event.listen(session, "before_flush", consume_insert)
     original_flush = session.flush
+
     def flush(*args, **kwargs):
         initial = writes._initial_insert.get()
         if initial is not None:
@@ -981,11 +1046,14 @@ def test_new_approval_initial_insert_is_explicit(
             elif injection == "initial_value":
                 initial[1].revision = 12
         return original_flush(*args, **kwargs)
+
     monkeypatch.setattr(session, "flush", flush)
     outer = session.get_transaction()
+
     def approve():
         return service.approve_submission(session, submission_id=9, reviewer=reviewer,
                                           existing_organizer_id=1, commit=False)
+
     if injection is not None:
         with pytest.raises(service.SubmissionStateConflictError, match="unscoped"):
             approve()
@@ -1020,8 +1088,10 @@ def test_initial_insert_failure_preserves_exception_and_blocks_later_flush():
     with Session() as session:
         session.begin()
         with session.begin_nested():
+
             def fail_before_sql(s, context, instances):
                 raise InsertionFailure("offline insertion failure")
+
             event.listen(session, "before_flush", fail_before_sql)
             with pytest.raises(InsertionFailure, match="offline insertion failure"):
                 writes.insert_unpublished_competition(session)

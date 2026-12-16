@@ -44,5 +44,5 @@ export function AdminDashboard({ apiBaseUrl }: { apiBaseUrl: string }) {
     (state.type === "empty" || state.type === "results") && state.page.offset !== offset
       ? { type: "loading" as const }
       : state;
-  return <><p className="page-shell"><Link href="/admin/changes">Published listing changes</Link></p><AdminDashboardView state={visibleState} onPage={setOffset} onRetry={() => setRetry((value) => value + 1)} /></>;
+  return <><p className="page-shell"><Link href="/admin/discovery">Discovery review</Link>{" · "}<Link href="/admin/changes">Published listing changes</Link></p><AdminDashboardView state={visibleState} onPage={setOffset} onRetry={() => setRetry((value) => value + 1)} /></>;
 }

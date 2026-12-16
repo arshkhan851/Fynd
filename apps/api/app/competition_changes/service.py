@@ -6,7 +6,7 @@ from uuid import uuid4
 from sqlalchemy import or_, select
 
 from app.auth.models import User
-from app.competition_changes.schemas import OwnerChangeRequest
+from app.competition_changes.schemas import AdminChangeRequest, OwnerChangeRequest
 from app.competition_mutations import canonical_write, guard_canonical_entry, write_canonical_fields
 from app.models import (
     Category,
@@ -187,16 +187,17 @@ def create_request(db, competition_id, user, payload):
 
 
 def _apply_content(db, competition, request, admin):
-    payload = OwnerChangeRequest.model_validate(
-        dict(
+    values = dict(
             schema_version=1,
             action=request.action,
             base_revision=request.base_revision,
             reason=request.reason,
             changes=request.changes,
-            consent=request.consent_snapshot,
         )
-    )
+    if request.requester_kind == "owner":
+        values["consent"] = request.consent_snapshot
+    payload = (OwnerChangeRequest if request.requester_kind == "owner"
+               else AdminChangeRequest).model_validate(values)
     updates = {}
     for operation in payload.changes.fields:
         if operation.op == "clear":

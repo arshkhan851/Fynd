@@ -257,6 +257,8 @@ def get_competition_detail(session: Session, competition_id: int) -> dict[str, A
             "id": competition.id,
             "title": competition.title,
             "is_published": competition.is_published,
+            "publication_state": competition.publication_state,
+            "revision": competition.revision,
             "description": competition.description,
             "eligibility_summary": competition.eligibility_summary,
             "format": competition.format,

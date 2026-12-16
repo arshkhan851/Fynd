@@ -29,6 +29,7 @@ class CanonicalMutationError(ValueError):
 _active: ContextVar[tuple[Session, Competition, object] | None] = ContextVar(
     "canonical_write", default=None
 )
+_pair_active: ContextVar[tuple | None] = ContextVar("canonical_pair_write", default=None)
 
 _approved = ContextVar("canonical_approved_changes", default=None)
 _initial_insert = ContextVar("canonical_initial_insert", default=None)
@@ -91,9 +92,11 @@ def _end_rejected_transaction(session, previous_transaction):
 def _refuse_unresolved_flush(session, _flush_context, _instances):
     active = _active.get()
     initial = _initial_insert.get()
+    pair_active = _pair_active.get()
     if (
         not session.info.get(_BLOCKED)
         and (active is None or active[0] is not session)
+        and (pair_active is None or pair_active[0] is not session)
         and (initial is None or initial[0] is not session)
     ):
         return
@@ -124,6 +127,18 @@ def _refuse_unresolved_flush(session, _flush_context, _instances):
             v
             for v in pending
             if (_approved.get() or {}).get(v, (None, {}))[0] != _fingerprint(session, v)
+        }
+    pair_active = _pair_active.get()
+    if pair_active is not None and pair_active[0] is session:
+        _, competitions, savepoint, _expected, updates, _original_redirects = pair_active
+        if session.get_nested_transaction() is not savepoint:
+            raise CanonicalMutationError("duplicate mutation savepoint is no longer active")
+        approved = _approved.get() or {}
+        pending = {
+            value
+            for value in pending
+            if value not in competitions.values()
+            or approved.get(value, (None, {}))[0] != _fingerprint(session, value)
         }
     if pending:
         raise CanonicalMutationError(
@@ -193,7 +208,11 @@ def insert_unpublished_competition(session: Session) -> Competition:
     enters canonical_write and increments revision once, from zero to one.
     No pending history is adopted, and prior rejection protection is preserved.
     """
-    if _active.get() is not None or _initial_insert.get() is not None:
+    if (
+        _active.get() is not None
+        or _pair_active.get() is not None
+        or _initial_insert.get() is not None
+    ):
         raise CanonicalMutationError("nested canonical operations are not allowed")
     guard_canonical_entry(session)
     savepoint = session.get_nested_transaction()
@@ -278,7 +297,11 @@ def canonical_write(
     expected_revision: int,
     lifecycle_action: str | None = None,
 ):
-    if _active.get() is not None or _initial_insert.get() is not None:
+    if (
+        _active.get() is not None
+        or _pair_active.get() is not None
+        or _initial_insert.get() is not None
+    ):
         raise CanonicalMutationError("nested canonical operations are not allowed")
     guard_canonical_entry(session)
     if type(expected_revision) is not int or not 0 <= expected_revision < 2**63 - 1:
@@ -337,6 +360,181 @@ def canonical_write(
         finally:
             _approved.reset(approved_token)
             _active.reset(token)
+
+
+@contextmanager
+def canonical_write_pair(
+    session: Session,
+    competition_ids,
+    *,
+    expected_revisions,
+    operation,
+    redirect_updates=None,
+):
+    """Lock and mutate exactly two competitions for duplicate decisions only.
+
+    The only caller-declared canonical field is ``duplicate_of_id``. Both rows
+    receive exactly one revision increment. Candidate and decision-event writes
+    made by the caller remain inside this same savepoint and outer transaction.
+    """
+    if (
+        _active.get() is not None
+        or _pair_active.get() is not None
+        or _initial_insert.get() is not None
+    ):
+        raise CanonicalMutationError("nested or overlapping canonical operations are not allowed")
+    guard_canonical_entry(session)
+    ids = tuple(competition_ids)
+    if (
+        len(ids) != 2
+        or len(set(ids)) != 2
+        or any(type(value) is not int or value <= 0 for value in ids)
+    ):
+        raise CanonicalMutationError(
+            "duplicate operation requires exactly two distinct competition IDs"
+        )
+    ordered_ids = tuple(sorted(ids))
+    if not isinstance(expected_revisions, dict) or set(expected_revisions) != set(ordered_ids):
+        raise CanonicalMutationError("expected revisions must cover exactly both competitions")
+    if any(
+        type(expected_revisions[value]) is not int or not 0 <= expected_revisions[value] < 2**63 - 1
+        for value in ordered_ids
+    ):
+        raise CanonicalMutationError("both expected revisions must be nonnegative integers")
+    updates = {} if redirect_updates is None else dict(redirect_updates)
+    if operation not in {"confirm_distinct", "consolidate", "reverse"}:
+        raise CanonicalMutationError("unsupported duplicate mutation operation")
+    if operation == "confirm_distinct" and updates:
+        raise CanonicalMutationError("duplicate decisions cannot change redirects")
+    if operation == "consolidate" and len(updates) != 1:
+        raise CanonicalMutationError("consolidation must declare exactly one redirect")
+    if operation == "reverse" and len(updates) != 1:
+        raise CanonicalMutationError("reversal must declare exactly one redirect clear")
+    if not set(updates).issubset(ordered_ids):
+        raise CanonicalMutationError("redirect updates may target only the locked pair")
+    if any(type(source) is not int for source in updates):
+        raise CanonicalMutationError("redirect source IDs must be integers")
+    if not session.in_transaction():
+        raise CanonicalMutationError("canonical write requires a caller-owned transaction")
+    for source, target in updates.items():
+        if target is not None and (
+            type(target) is not int or target not in ordered_ids or target == source
+        ):
+            raise CanonicalMutationError(
+                "duplicate redirects must point to the other locked competition"
+            )
+    proposed = {value: updates.get(value, _MISSING_REDIRECT) for value in ordered_ids}
+    for source, target in updates.items():
+        if target is not None and proposed[target] == source:
+            raise CanonicalMutationError("duplicate redirects cannot form a cycle")
+
+    with session.begin_nested() as savepoint:
+        rows = session.scalars(
+            select(Competition)
+            .where(Competition.id.in_(ordered_ids))
+            .order_by(Competition.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).all()
+        if len(rows) != 2 or tuple(row.id for row in rows) != ordered_ids:
+            raise CanonicalMutationError("both competitions must exist")
+        competitions = dict(zip(ordered_ids, rows, strict=True))
+        for competition_id, competition in competitions.items():
+            if competition.revision != expected_revisions[competition_id]:
+                raise CanonicalMutationError("one or both competition revisions are stale")
+        # Redirect targets must remain canonical; this rejects chains and cycles.
+        for source, target in updates.items():
+            if target is not None:
+                target_row = competitions[target]
+                if target_row.duplicate_of_id is not None:
+                    raise CanonicalMutationError("redirect target is already consolidated")
+                dependent = session.scalar(
+                    select(Competition.id).where(Competition.duplicate_of_id == source).limit(1)
+                )
+                if dependent is not None:
+                    raise CanonicalMutationError("redirect would create a duplicate chain")
+        original_redirects = {
+            competition_id: competition.duplicate_of_id
+            for competition_id, competition in competitions.items()
+        }
+        if operation == "consolidate":
+            source, target = next(iter(updates.items()))
+            if target is None or original_redirects[source] is not None:
+                raise CanonicalMutationError(
+                    "consolidation requires a new redirect from a canonical record"
+                )
+        elif operation == "reverse":
+            source, target = next(iter(updates.items()))
+            if target is not None or original_redirects[source] != next(
+                value for value in ordered_ids if value != source
+            ):
+                raise CanonicalMutationError("reversal must clear the existing pair redirect")
+        token = _pair_active.set(
+            (
+                session,
+                competitions,
+                savepoint,
+                dict(expected_revisions),
+                updates,
+                original_redirects,
+            )
+        )
+        approved_token = _approved.set({})
+        try:
+            for source, intended in updates.items():
+                competition = competitions[source]
+                if competition.duplicate_of_id is not None and intended is not None:
+                    raise CanonicalMutationError(
+                        "already redirected competitions cannot be consolidated"
+                    )
+                competition.duplicate_of_id = intended
+                _approved.get()[competition] = (
+                    _fingerprint(session, competition),
+                    {"duplicate_of_id": intended},
+                )
+            _refuse_unresolved_flush(session, None, None)
+            yield {"competitions": competitions, "original_redirects": original_redirects}
+            if session.get_nested_transaction() is not savepoint:
+                raise CanonicalMutationError("duplicate mutation savepoint is no longer active")
+            for competition_id, competition in competitions.items():
+                expected = expected_revisions[competition_id]
+                if competition.revision != expected:
+                    raise CanonicalMutationError(
+                        "revision may only be changed by the write context"
+                    )
+                state = inspect(competition)
+                for key, attribute in state.attrs.items():
+                    if not attribute.history.has_changes():
+                        continue
+                    if key == "duplicate_of_id" and competition_id in updates:
+                        if competition.duplicate_of_id != updates[competition_id]:
+                            raise CanonicalMutationError(
+                                "declared redirect was changed during duplicate operation"
+                            )
+                        continue
+                    raise CanonicalMutationError(
+                        "duplicate operation changed an unauthorized competition field"
+                    )
+                if (
+                    competition_id in updates
+                    and competition.duplicate_of_id != updates[competition_id]
+                ):
+                    raise CanonicalMutationError(
+                        "declared redirect was changed during duplicate operation"
+                    )
+                competition.revision = expected + 1
+                permitted = {"revision": expected + 1}
+                if competition_id in updates:
+                    permitted["duplicate_of_id"] = updates[competition_id]
+                _approved.get()[competition] = (_fingerprint(session, competition), permitted)
+            _refuse_unresolved_flush(session, None, None)
+            session.flush()
+        finally:
+            _approved.reset(approved_token)
+            _pair_active.reset(token)
+
+
+_MISSING_REDIRECT = object()
 
 
 event.listen(Session, "before_flush", _refuse_unresolved_flush)

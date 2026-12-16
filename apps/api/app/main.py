@@ -22,6 +22,7 @@ from app.models import (
     CompetitionOrganizer,
     CompetitionSource,
 )
+from app.review.router import duplicate_router as admin_duplicate_review_router
 from app.review.router import router as admin_evidence_review_router
 from app.saved_opportunities.router import router as saved_opportunities_router
 from app.submissions.admin_router import router as admin_submissions_router
@@ -33,6 +34,7 @@ app.include_router(changes_router, prefix="/api/v1")
 app.include_router(submissions_router, prefix="/api/v1")
 app.include_router(saved_opportunities_router, prefix="/api/v1")
 app.include_router(admin_evidence_review_router, prefix="/api/v1")
+app.include_router(admin_duplicate_review_router, prefix="/api/v1")
 app.include_router(admin_submissions_router, prefix="/api/v1")
 
 _default_origins = "http://localhost:3000,http://127.0.0.1:3000"

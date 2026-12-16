@@ -1,14 +1,20 @@
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.auth.dependencies import require_admin
 from app.auth.models import User
+from app.competition_changes import service as change_service
 from app.database import get_db
 from app.discovery.registry import RegistryError
-from app.models import FieldEvidence
+from app.models import Competition, CompetitionSource, EvidenceReviewEvent, FieldEvidence
+from app.review import discovery_lifecycle, duplicates
+from app.review.discovery_lifecycle import DiscoveryDecision
 from app.review.schemas import (
+    DuplicateDecisionRequest,
+    DuplicateReversalRequest,
     EvidenceAcceptanceRequest,
     EvidenceDetailResponse,
     EvidenceMutationResponse,
@@ -17,12 +23,204 @@ from app.review.schemas import (
 from app.review.service import (
     ReviewError,
     accept_evidence,
+    get_competition_detail,
     get_evidence_detail,
     list_pending_evidence,
     reject_evidence,
 )
 
 router = APIRouter(prefix="/admin/evidence", tags=["admin-evidence-review"])
+duplicate_router = APIRouter(prefix="/admin/duplicates", tags=["admin-duplicate-review"])
+
+
+@duplicate_router.get("")
+def list_duplicate_candidates(
+    db: Annotated[Session, Depends(get_db)],
+    _admin: Annotated[User, Depends(require_admin)],
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+):
+    return duplicates.pending_candidates(db, limit=limit, offset=offset)
+
+
+@duplicate_router.get("/{a_id}/{b_id}")
+def get_duplicate_candidate(
+    a_id: Annotated[int, Path(ge=1)],
+    b_id: Annotated[int, Path(ge=1)],
+    db: Annotated[Session, Depends(get_db)],
+    _admin: Annotated[User, Depends(require_admin)],
+):
+    try:
+        return duplicates.candidate_detail(db, a_id=a_id, b_id=b_id)
+    except duplicates.DuplicateConflict as exc:
+        raise HTTPException(404, str(exc)) from None
+
+
+@duplicate_router.post("/{a_id}/{b_id}/decision")
+def decide_duplicate_candidate(
+    a_id: Annotated[int, Path(ge=1)],
+    b_id: Annotated[int, Path(ge=1)],
+    payload: DuplicateDecisionRequest,
+    db: Annotated[Session, Depends(get_db)],
+    admin: Annotated[User, Depends(require_admin)],
+):
+    try:
+        event = duplicates.decide(
+            db,
+            a_id=a_id,
+            b_id=b_id,
+            admin=admin,
+            action=payload.action,
+            reason=payload.reason,
+            expected_a=payload.expected_a_revision,
+            expected_b=payload.expected_b_revision,
+            canonical_id=payload.canonical_competition_id,
+        )
+        db.commit()
+        return {"status": "recorded", "event_id": event.id, "action": event.action}
+    except duplicates.DuplicateConflict as exc:
+        db.rollback()
+        raise HTTPException(409, str(exc)) from None
+    except change_service.ChangeForbidden:
+        db.rollback()
+        raise HTTPException(403, "Active administrator access is required") from None
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(422, str(exc)) from None
+    except Exception:
+        db.rollback()
+        raise HTTPException(503, "Duplicate decision could not be recorded") from None
+
+
+@duplicate_router.post("/events/{event_id}/reverse")
+def reverse_duplicate_consolidation(
+    event_id: Annotated[str, Path()],
+    payload: DuplicateReversalRequest,
+    db: Annotated[Session, Depends(get_db)],
+    admin: Annotated[User, Depends(require_admin)],
+):
+    from uuid import UUID
+
+    try:
+        parsed_event_id = UUID(event_id)
+    except ValueError:
+        raise HTTPException(422, "event_id must be a UUID") from None
+    try:
+        event = duplicates.reverse(
+            db,
+            event_id=parsed_event_id,
+            admin=admin,
+            reason=payload.reason,
+            expected_a=payload.expected_a_revision,
+            expected_b=payload.expected_b_revision,
+        )
+        db.commit()
+        return {"status": "recorded", "event_id": event.id, "action": event.action}
+    except duplicates.DuplicateConflict as exc:
+        db.rollback()
+        raise HTTPException(409, str(exc)) from None
+    except change_service.ChangeForbidden:
+        db.rollback()
+        raise HTTPException(403, "Active administrator access is required") from None
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(422, str(exc)) from None
+    except Exception:
+        db.rollback()
+        raise HTTPException(503, "Duplicate reversal could not be recorded") from None
+
+
+@router.post("/competitions/{competition_id}/decision")
+def decide_discovery(
+    competition_id: Annotated[int, Path(ge=1)],
+    payload: "DiscoveryDecision",
+    db: Annotated[Session, Depends(get_db)],
+    admin: Annotated[User, Depends(require_admin)],
+):
+    try:
+        discovery_lifecycle.apply(db, competition_id, admin, payload)
+        db.commit()
+        return {"status": "recorded"}
+    except (ReviewError, change_service.ChangeConflict) as exc:
+        db.rollback()
+        raise HTTPException(409, str(exc)) from None
+    except change_service.ChangeForbidden:
+        db.rollback()
+        raise HTTPException(403, "Administrator and discovery source access required") from None
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(422, str(exc)) from None
+    except Exception:
+        db.rollback()
+        raise HTTPException(503, "Decision could not be recorded") from None
+
+
+@router.get("/competitions/{competition_id}/history")
+def discovery_history(
+    competition_id: Annotated[int, Path(ge=1)],
+    db: Annotated[Session, Depends(get_db)],
+    _admin: Annotated[User, Depends(require_admin)],
+):
+    evidence_events = db.execute(
+        select(EvidenceReviewEvent, FieldEvidence)
+        .join(FieldEvidence, FieldEvidence.id == EvidenceReviewEvent.evidence_id)
+        .where(FieldEvidence.competition_id == competition_id)
+        .order_by(EvidenceReviewEvent.created_at, EvidenceReviewEvent.id)
+    ).all()
+    return {
+        "changes": discovery_lifecycle.history(db, competition_id),
+        "evidence": [
+            dict(
+                id=e.id,
+                actor=e.reviewer_user_id,
+                timestamp=e.created_at,
+                action=e.action,
+                field=f.field_name,
+                previous=e.previous_state,
+                resulting=e.new_state,
+            )
+            for e, f in evidence_events
+        ],
+    }
+
+
+@router.get("/competitions")
+def discovery_queue(
+    db: Annotated[Session, Depends(get_db)],
+    _admin: Annotated[User, Depends(require_admin)],
+    offset: Annotated[int, Query(ge=0)] = 0,
+):
+    rows = db.scalars(
+        select(Competition)
+        .where(Competition.id.in_(select(CompetitionSource.competition_id)))
+        .order_by(Competition.id.desc())
+        .offset(offset)
+        .limit(26)
+    ).all()
+    return {
+        "items": [
+            {
+                "id": c.id,
+                "title": c.title,
+                "revision": c.revision,
+                "publication_state": c.publication_state,
+            }
+            for c in rows[:25]
+        ],
+        "has_more": len(rows) > 25,
+    }
+
+
+@router.get("/competitions/{competition_id}")
+def discovery_detail(
+    competition_id: Annotated[int, Path(ge=1)],
+    db: Annotated[Session, Depends(get_db)],
+    _admin: Annotated[User, Depends(require_admin)],
+):
+    try:
+        return get_competition_detail(db, competition_id)
+    except ReviewError as exc:
+        raise _review_error(exc) from exc
 
 
 def _review_error(exc: ReviewError) -> HTTPException:

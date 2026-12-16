@@ -67,6 +67,10 @@ class Competition(Base):
             name="ck_competitions_event_ends_precision",
         ),
         CheckConstraint(
+            "duplicate_of_id IS NULL OR duplicate_of_id <> id",
+            name="ck_competitions_no_self_redirect",
+        ),
+        CheckConstraint(
             "event_starts_at IS NULL OR event_ends_at IS NULL "
             "OR event_ends_at >= event_starts_at",
             name="ck_competitions_event_timestamp_order",
@@ -96,6 +100,9 @@ class Competition(Base):
     )
     revision: Mapped[int] = mapped_column(
         BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    duplicate_of_id: Mapped[int | None] = mapped_column(
+        ForeignKey("competitions.id", ondelete="RESTRICT")
     )
     change_requests: Mapped[list[CompetitionChangeRequest]] = relationship(
         back_populates="competition", passive_deletes=True
@@ -863,10 +870,10 @@ class DuplicateCandidate(Base):
     )
 
     competition_a_id: Mapped[int] = mapped_column(
-        ForeignKey("competitions.id", ondelete="CASCADE"), primary_key=True
+        ForeignKey("competitions.id", ondelete="RESTRICT"), primary_key=True
     )
     competition_b_id: Mapped[int] = mapped_column(
-        ForeignKey("competitions.id", ondelete="CASCADE"), primary_key=True
+        ForeignKey("competitions.id", ondelete="RESTRICT"), primary_key=True
     )
     score: Mapped[Decimal] = mapped_column(Numeric(4, 3), nullable=False)
     matching_signals: Mapped[dict] = mapped_column(JSONB, nullable=False)
@@ -881,6 +888,86 @@ class DuplicateCandidate(Base):
     review_note: Mapped[str | None] = mapped_column(Text)
 
 
+class DuplicateDecisionEvent(Base):
+    __tablename__ = "duplicate_decision_events"
+    __table_args__ = (
+        CheckConstraint(
+            "action IN ('confirmed_same', 'confirmed_distinct', 'consolidated', 'reversed')",
+            name="ck_duplicate_decision_action",
+        ),
+        CheckConstraint(
+            "length(trim(reason)) BETWEEN 1 AND 2000",
+            name="ck_duplicate_decision_reason",
+        ),
+        CheckConstraint(
+            "expected_a_revision >= 0 AND expected_b_revision >= 0",
+            name="ck_duplicate_decision_expected_revisions",
+        ),
+        CheckConstraint(
+            "resulting_a_revision = expected_a_revision + 1 AND "
+            "resulting_b_revision = expected_b_revision + 1",
+            name="ck_duplicate_decision_result_revisions",
+        ),
+        CheckConstraint(
+            "candidate_a_id = competition_a_id AND candidate_b_id = competition_b_id",
+            name="ck_duplicate_decision_candidate_competition_pair",
+        ),
+        CheckConstraint(
+            "(action = 'reversed' AND consolidation_event_id IS NOT NULL) OR "
+            "(action <> 'reversed' AND consolidation_event_id IS NULL)",
+            name="ck_duplicate_decision_consolidation_reference",
+        ),
+        ForeignKeyConstraint(
+            ["candidate_a_id", "candidate_b_id"],
+            ["duplicate_candidates.competition_a_id", "duplicate_candidates.competition_b_id"],
+            ondelete="RESTRICT",
+        ),
+        Index(
+            "ix_duplicate_decision_pair_created",
+            "candidate_a_id",
+            "candidate_b_id",
+            "created_at",
+        ),
+        Index(
+            "uq_duplicate_decision_pair_consolidated",
+            "candidate_a_id",
+            "candidate_b_id",
+            unique=True,
+            postgresql_where=text("action IN ('confirmed_same', 'consolidated')"),
+        ),
+        Index(
+            "uq_duplicate_decision_reversed_consolidation",
+            "consolidation_event_id",
+            unique=True,
+            postgresql_where=text("action = 'reversed'"),
+        ),
+    )
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    candidate_a_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    candidate_b_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    competition_a_id: Mapped[int] = mapped_column(
+        ForeignKey("competitions.id", ondelete="RESTRICT"), nullable=False
+    )
+    competition_b_id: Mapped[int] = mapped_column(
+        ForeignKey("competitions.id", ondelete="RESTRICT"), nullable=False
+    )
+    administrator_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    action: Mapped[str] = mapped_column(String(24), nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    expected_a_revision: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    expected_b_revision: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    resulting_a_revision: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    resulting_b_revision: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    consolidation_event_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("duplicate_decision_events.id", ondelete="RESTRICT")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
 class CompetitionChangeRequest(Base):
     """Immutable proposed changes; requester identity is supplied by authenticated services."""
 
@@ -890,7 +977,7 @@ class CompetitionChangeRequest(Base):
         CheckConstraint("schema_version = 1", name="ck_change_request_version"),
         CheckConstraint("base_revision >= 0", name="ck_change_request_revision"),
         CheckConstraint(
-            "action IN ('correct', 'cancel', 'remove', 'restore')",
+            "action IN ('correct', 'cancel', 'remove', 'restore', 'review')",
             name="ck_change_request_action",
         ),
         CheckConstraint(

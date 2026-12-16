@@ -3,7 +3,7 @@ from decimal import Decimal
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class PendingEvidenceItem(BaseModel):
@@ -68,3 +68,25 @@ class EvidenceMutationResponse(BaseModel):
 
 class EvidenceAcceptanceRequest(BaseModel):
     expected_revision: int = Field(strict=True, ge=0, lt=2**63 - 1)
+
+
+class DuplicateDecisionRequest(BaseModel):
+    action: Literal["confirmed_same", "confirmed_distinct"]
+    reason: str = Field(min_length=1, max_length=2000)
+    expected_a_revision: int = Field(strict=True, ge=0, lt=2**63 - 1)
+    expected_b_revision: int = Field(strict=True, ge=0, lt=2**63 - 1)
+    canonical_competition_id: int | None = Field(default=None, strict=True, ge=1)
+
+    @model_validator(mode="after")
+    def require_canonical_for_same(self):
+        if self.action == "confirmed_same" and self.canonical_competition_id is None:
+            raise ValueError("canonical_competition_id is required when confirming same")
+        if self.action == "confirmed_distinct" and self.canonical_competition_id is not None:
+            raise ValueError("canonical_competition_id is only valid when confirming same")
+        return self
+
+
+class DuplicateReversalRequest(BaseModel):
+    reason: str = Field(min_length=1, max_length=2000)
+    expected_a_revision: int = Field(strict=True, ge=0, lt=2**63 - 1)
+    expected_b_revision: int = Field(strict=True, ge=0, lt=2**63 - 1)
