@@ -40,8 +40,21 @@ def list_saved_opportunities(
     current_user: Annotated[User, Depends(get_current_user)],
     limit: Annotated[int, Query(ge=1, le=50)] = 20,
     offset: Annotated[int, Query(ge=0)] = 0,
+    competition_id: Annotated[list[int] | None, Query(max_length=50)] = None,
 ) -> SavedOpportunityListResponse:
-    filters = (SavedCompetition.user_id == current_user.id,)
+    if competition_id is not None and (
+        len(competition_id) > 50
+        or any(item < 1 for item in competition_id)
+        or len(set(competition_id)) != len(competition_id)
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="competition_id values must be distinct positive IDs",
+        )
+
+    filters = [SavedCompetition.user_id == current_user.id]
+    if competition_id is not None:
+        filters.append(SavedCompetition.competition_id.in_(competition_id))
     try:
         total = (
             db.scalar(

@@ -2,6 +2,8 @@ import { CURRENT_CONSENT_DECLARATION_TEXT, CURRENT_CONSENT_DECLARATION_VERSION }
 
 export type AuthenticatedUser = { id: string; email: string; is_admin: boolean };
 export const AUTH_LOGOUT_EVENT = "fynd:auth-logout";
+export const AUTH_LOGIN_EVENT = "fynd:auth-login";
+export const SAVED_OPPORTUNITY_CHANGED_EVENT = "fynd:saved-opportunity-changed";
 
 export type SubmissionCreatePayload = {
   title: string;

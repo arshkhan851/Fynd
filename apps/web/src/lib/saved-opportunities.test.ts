@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   getSavedOpportunities,
+  getSavedOpportunityIds,
   removeSavedOpportunity,
   saveOpportunity,
   SavedOpportunitiesApiError,
@@ -21,6 +22,39 @@ const savedItem = {
 };
 
 describe("Saved Opportunities API client", () => {
+  it("hydrates many competition IDs from one owner-scoped list request", async () => {
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({
+      items: [savedItem, { ...savedItem, competition_id: 99 }],
+      total: 2,
+      limit: 3,
+      offset: 0,
+    }));
+
+    expect(await getSavedOpportunityIds("http://api.test", [42, 99, 100])).toEqual(new Set([42, 99]));
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls[0][0]).toEqual(new URL(
+      "http://api.test/api/v1/saved-opportunities?limit=3&offset=0&competition_id=42&competition_id=99&competition_id=100",
+    ));
+    expect(fetch.mock.calls[0][1]).toEqual(expect.objectContaining({ credentials: "include", cache: "no-store" }));
+  });
+
+  it("does not request status for an empty competition set", async () => {
+    const fetch = vi.spyOn(globalThis, "fetch");
+    await expect(getSavedOpportunityIds("http://api.test", [])).resolves.toEqual(new Set());
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("treats an unauthenticated status lookup as signed out", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      Response.json({ detail: "Unauthorized" }, { status: 401 }),
+    );
+
+    await expect(getSavedOpportunityIds("http://api.test", [42])).rejects.toMatchObject({
+      status: 401,
+      message: "Please sign in to manage saved opportunities.",
+    });
+  });
+
   it("gets and parses a paginated response with the requested query parameters", async () => {
     const page = { items: [savedItem], total: 21, limit: 10, offset: 10 };
     const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json(page));

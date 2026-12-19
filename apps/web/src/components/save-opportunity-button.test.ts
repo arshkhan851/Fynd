@@ -7,6 +7,11 @@ import {
   SaveOpportunityButton,
   SaveOpportunityButtonView,
 } from "./save-opportunity-button";
+import {
+  SavedOpportunityStatusProvider,
+  resolveSavedStatus,
+  updateSavedOpportunityIds,
+} from "./saved-opportunity-status";
 import * as savedOpportunitiesApi from "../lib/saved-opportunities";
 import { SavedOpportunitiesApiError } from "../lib/saved-opportunities";
 
@@ -17,15 +22,27 @@ describe("SaveOpportunityButton", () => {
     const save = vi.spyOn(savedOpportunitiesApi, "saveOpportunity");
 
     const html = renderToStaticMarkup(
-      createElement(SaveOpportunityButton, {
-        competitionId: 42,
-        apiBaseUrl: "http://api.test",
-      }),
+      createElement(SavedOpportunityStatusProvider, { apiBaseUrl: "http://api.test", competitionIds: [42] },
+        createElement(SaveOpportunityButton, { competitionId: 42, apiBaseUrl: "http://api.test" })),
     );
 
-    expect(html).toContain("Save opportunity");
+    expect(html).toContain("Checking saved status");
     expect(html).not.toContain("Saved");
     expect(save).not.toHaveBeenCalled();
+  });
+
+  it("resolves hydrated, signed-out and failed status states without assuming unsaved", () => {
+    expect(resolveSavedStatus("ready", new Set([42]), 42)).toBe("saved");
+    expect(resolveSavedStatus("ready", new Set([42]), 43)).toBe("ready");
+    expect(resolveSavedStatus("loading", new Set(), 42)).toBe("checking");
+    expect(resolveSavedStatus("signed-out", new Set(), 42)).toBe("ready");
+    expect(resolveSavedStatus("error", new Set(), 42)).toBe("status-error");
+  });
+
+  it("updates shared page status after a successful save or removal", () => {
+    const saved = updateSavedOpportunityIds(new Set([42]), 43, true);
+    expect(saved).toEqual(new Set([42, 43]));
+    expect(updateSavedOpportunityIds(saved, 42, false)).toEqual(new Set([43]));
   });
 
   it("shows a disabled loading state", () => {
@@ -40,6 +57,22 @@ describe("SaveOpportunityButton", () => {
     expect(html).toContain("Saving…");
     expect(html).toContain('disabled=""');
     expect(html).toContain('aria-busy="true"');
+  });
+
+  it("shows a retry action when saved status cannot be loaded", () => {
+    const retry = vi.fn();
+    const html = renderToStaticMarkup(
+      createElement(SaveOpportunityButtonView, {
+        competitionId: 42,
+        state: { type: "status-error" },
+        onSave: vi.fn(),
+        onRetry: retry,
+      }),
+    );
+
+    expect(html).toContain("Could not check whether this opportunity is saved.");
+    expect(html).toContain("Retry");
+    expect(html).toContain('role="alert"');
   });
 
   it("shows success only after the save action confirms success", async () => {

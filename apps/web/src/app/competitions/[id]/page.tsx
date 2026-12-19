@@ -5,6 +5,7 @@ import { cache } from "react";
 
 import { SiteHeader } from "@/components/site-header";
 import { SaveOpportunityButton } from "@/components/save-opportunity-button";
+import { SavedOpportunityStatusProvider } from "@/components/saved-opportunity-status";
 import { APP_NAME } from "@/lib/config";
 import { getCompetition } from "@/lib/competitions";
 import { availabilityLabel } from "@/lib/competition-trust";
@@ -105,10 +106,17 @@ export default async function CompetitionDetailPage({
               ))}
             </ul>
           )}
-          {competition.availability === "published" && <SaveOpportunityButton
-            competitionId={competition.id}
-            apiBaseUrl={process.env.API_BASE_URL ?? ""}
-          />}
+          {competition.availability === "published" && (
+            <SavedOpportunityStatusProvider
+              apiBaseUrl={process.env.API_BASE_URL ?? ""}
+              competitionIds={[competition.id]}
+            >
+              <SaveOpportunityButton
+                competitionId={competition.id}
+                apiBaseUrl={process.env.API_BASE_URL ?? ""}
+              />
+            </SavedOpportunityStatusProvider>
+          )}
         </section>
 
         <ul aria-label="Competition metadata" className="metadata-strip">

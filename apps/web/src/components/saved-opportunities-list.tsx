@@ -9,7 +9,7 @@ import {
   SavedOpportunitiesApiError,
   type SavedOpportunityPage,
 } from "../lib/saved-opportunities";
-import { AUTH_LOGOUT_EVENT } from "../lib/submissions";
+import { AUTH_LOGOUT_EVENT, SAVED_OPPORTUNITY_CHANGED_EVENT } from "../lib/submissions";
 import { availabilityLabel } from "../lib/competition-trust";
 
 const PAGE_SIZE = 20;
@@ -268,6 +268,9 @@ export function SavedOpportunitiesList({ apiBaseUrl }: { apiBaseUrl: string }) {
     setActionError(null);
     try {
       await requestSavedOpportunityRemoval(apiBaseUrl, competitionId);
+      window.dispatchEvent(new CustomEvent(SAVED_OPPORTUNITY_CHANGED_EVENT, {
+        detail: { competitionId, saved: false },
+      }));
       if (offsetRef.current !== requestedOffset) return;
       const completion = completeSavedOpportunityRemoval(
         stateRef.current,

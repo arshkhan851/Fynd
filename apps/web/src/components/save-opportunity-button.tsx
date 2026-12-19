@@ -3,12 +3,15 @@
 import Link from "next/link";
 import { useRef, useState } from "react";
 
+import { resolveSavedStatus, useSavedOpportunityStatus } from "./saved-opportunity-status";
 import {
   saveOpportunity,
   SavedOpportunitiesApiError,
 } from "../lib/saved-opportunities";
 
 export type SaveOpportunityButtonState =
+  | { type: "checking" }
+  | { type: "status-error" }
   | { type: "ready" }
   | { type: "saving" }
   | { type: "saved" }
@@ -40,10 +43,12 @@ export function SaveOpportunityButtonView({
   competitionId,
   state,
   onSave,
+  onRetry,
 }: {
   competitionId: number;
   state: SaveOpportunityButtonState;
   onSave: () => void;
+  onRetry?: () => void;
 }) {
   if (state.type === "sign-in") {
     const returnTo = `/competitions/${competitionId}`;
@@ -58,6 +63,19 @@ export function SaveOpportunityButtonView({
         <p className="save-opportunity-note">
           After signing in, return here and choose Save again.
         </p>
+      </div>
+    );
+  }
+
+  if (state.type === "checking") {
+    return <p className="save-opportunity-note" role="status">Checking saved statusâ€¦</p>;
+  }
+
+  if (state.type === "status-error") {
+    return (
+      <div className="save-opportunity-control">
+        <p className="save-opportunity-note field-error" role="alert">Could not check whether this opportunity is saved.</p>
+        <button className="text-button" onClick={onRetry} type="button">Retry</button>
       </div>
     );
   }
@@ -98,15 +116,34 @@ export function SaveOpportunityButton({
   competitionId: number;
   apiBaseUrl: string;
 }) {
-  const [state, setState] = useState<SaveOpportunityButtonState>({ type: "ready" });
+  const status = useSavedOpportunityStatus();
+  const [actionState, setActionState] = useState<{
+    state: SaveOpportunityButtonState;
+    authVersion: number;
+  } | null>(null);
   const requestInFlight = useRef(false);
+  const hydratedState = resolveSavedStatus(status.state, status.savedIds, competitionId);
+  const currentAction = actionState?.authVersion === status.authVersion ? actionState.state : null;
+  const state: SaveOpportunityButtonState = currentAction &&
+    currentAction.type !== "saved" && currentAction.type !== "ready"
+    ? currentAction
+    : hydratedState === "checking" ? { type: "checking" }
+      : hydratedState === "status-error" ? { type: "status-error" }
+        : hydratedState === "saved" ? { type: "saved" }
+          : { type: "ready" };
 
   async function handleSave() {
     if (requestInFlight.current || state.type === "saved") return;
     requestInFlight.current = true;
-    setState({ type: "saving" });
+    setActionState({ state: { type: "saving" }, authVersion: status.authVersion });
     try {
-      setState(await performSaveOpportunity(apiBaseUrl, competitionId));
+      const result = await performSaveOpportunity(apiBaseUrl, competitionId);
+      if (result.type === "saved") {
+        status.setSaved(competitionId, true);
+        setActionState(null);
+      } else {
+        setActionState({ state: result, authVersion: status.authVersion });
+      }
     } finally {
       requestInFlight.current = false;
     }
@@ -116,6 +153,7 @@ export function SaveOpportunityButton({
     <SaveOpportunityButtonView
       competitionId={competitionId}
       state={state}
+      onRetry={status.refresh}
       onSave={() => void handleSave()}
     />
   );

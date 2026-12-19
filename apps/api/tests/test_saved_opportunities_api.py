@@ -203,6 +203,36 @@ def test_users_can_save_same_competition_without_exposing_each_others_data(
     assert _saved_count(db, user_b.id) == 1
 
 
+def test_saved_status_filter_is_batched_and_remains_owner_scoped(
+    saved_opportunities_db, client
+):
+    db = saved_opportunities_db
+    owner_client = TestClient(app)
+    owner = _login(owner_client, db, email=f"saved-status-owner-{uuid4().hex}@example.org")
+    other = _login(client, db, email=f"saved-status-other-{uuid4().hex}@example.org")
+    first = _public_competition(db)
+    second = _public_competition(db)
+    third = _public_competition(db)
+    owner_client.put(f"/api/v1/saved-opportunities/{first.id}")
+    client.put(f"/api/v1/saved-opportunities/{second.id}")
+
+    response = owner_client.get(
+        "/api/v1/saved-opportunities",
+        params=[
+            ("competition_id", str(first.id)),
+            ("competition_id", str(second.id)),
+            ("competition_id", str(third.id)),
+            ("limit", "3"),
+        ],
+    )
+
+    assert response.status_code == 200
+    assert response.json()["total"] == 1
+    assert [item["competition_id"] for item in response.json()["items"]] == [first.id]
+    assert _saved_count(db, owner.id) == 1
+    assert _saved_count(db, other.id) == 1
+
+
 def test_save_is_idempotent_and_removal_is_idempotent(saved_opportunities_db, client):
     db = saved_opportunities_db
     user = _login(client, db, email=f"saved-idempotent-{uuid4().hex}@example.org")

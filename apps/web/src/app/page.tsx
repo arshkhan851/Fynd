@@ -2,6 +2,7 @@ import Link from "next/link";
 import { connection } from "next/server";
 
 import { CompetitionCard } from "@/components/competition-card";
+import { SavedOpportunityStatusProvider } from "@/components/saved-opportunity-status";
 import { SiteHeader } from "@/components/site-header";
 import { APP_NAME } from "@/lib/config";
 import { getCompetitionCategories, getCompetitions } from "@/lib/competitions";
@@ -157,14 +158,19 @@ export default async function Home({ searchParams }: HomeProps) {
           ) : (
             <>
               <div className="competition-list">
-                {offset === 0 && <CompetitionCard competition={competitions[0]} apiBaseUrl={process.env.API_BASE_URL ?? ""} featured />}
-                {competitions.slice(offset === 0 ? 1 : 0).map((competition) => (
-                  <CompetitionCard
-                    apiBaseUrl={process.env.API_BASE_URL ?? ""}
-                    competition={competition}
-                    key={competition.id}
-                  />
-                ))}
+                <SavedOpportunityStatusProvider
+                  apiBaseUrl={process.env.API_BASE_URL ?? ""}
+                  competitionIds={competitions.map((competition) => competition.id)}
+                >
+                  {offset === 0 && <CompetitionCard competition={competitions[0]} apiBaseUrl={process.env.API_BASE_URL ?? ""} featured />}
+                  {competitions.slice(offset === 0 ? 1 : 0).map((competition) => (
+                    <CompetitionCard
+                      apiBaseUrl={process.env.API_BASE_URL ?? ""}
+                      competition={competition}
+                      key={competition.id}
+                    />
+                  ))}
+                </SavedOpportunityStatusProvider>
               </div>
               {(offset > 0 || nextOffset < page!.total) && (
                 <nav className="competition-pagination" aria-label="Competition pages">

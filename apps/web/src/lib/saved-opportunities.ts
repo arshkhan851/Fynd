@@ -135,6 +135,7 @@ export async function getSavedOpportunities(
   apiBaseUrl: string,
   limit = 20,
   offset = 0,
+  competitionIds?: readonly number[],
 ): Promise<SavedOpportunityPage> {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_PAGE_SIZE) {
     throw new RangeError(`limit must be an integer between 1 and ${MAX_PAGE_SIZE}`);
@@ -142,10 +143,33 @@ export async function getSavedOpportunities(
   if (!Number.isSafeInteger(offset) || offset < 0) {
     throw new RangeError("offset must be a non-negative integer");
   }
+  if (competitionIds !== undefined && (
+    competitionIds.length < 1 ||
+    competitionIds.length > MAX_PAGE_SIZE ||
+    competitionIds.some((id) => !Number.isSafeInteger(id) || id < 1) ||
+    new Set(competitionIds).size !== competitionIds.length
+  )) {
+    throw new RangeError(`competitionIds must contain 1 to ${MAX_PAGE_SIZE} distinct positive IDs`);
+  }
 
   const query = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+  for (const id of competitionIds ?? []) query.append("competition_id", String(id));
   const response = await authenticatedFetch(apiBaseUrl, `${API_PATH}?${query}`);
   return parseResponse(response, isSavedOpportunityPage);
+}
+
+export async function getSavedOpportunityIds(
+  apiBaseUrl: string,
+  competitionIds: readonly number[],
+): Promise<Set<number>> {
+  if (competitionIds.length === 0) return new Set();
+  const page = await getSavedOpportunities(apiBaseUrl, competitionIds.length, 0, competitionIds);
+  const requested = new Set(competitionIds);
+  const result = new Set(page.items.map((item) => item.competition_id));
+  if ([...result].some((id) => !requested.has(id))) {
+    throw new SavedOpportunitiesApiError(null, "Unexpected response from the API");
+  }
+  return result;
 }
 
 async function mutateSavedOpportunity(
