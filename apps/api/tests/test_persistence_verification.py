@@ -28,6 +28,93 @@ def resource(run, identifier, *, network=False):
     }
 
 
+@pytest.mark.parametrize(
+    "category",
+    [
+        "container inspection",
+        "container ownership",
+        "network identity",
+        "network address",
+        "verifier process setup",
+    ],
+)
+def test_runtime_python_boundaries_block_later_stages(monkeypatch, category):
+    run = runner.VerificationRun("exact", env={})
+    run.container_id, run.network_id = "a" * 64, "b" * 64
+    obj = resource(run, run.container_id)
+    obj["NetworkSettings"] = {
+        "Networks": {
+            "test": {
+                "NetworkID": run.network_id,
+                "IPAddress": "192.0.2.1",
+            }
+        }
+    }
+    if category == "container ownership":
+        obj["Id"] = "wrong"
+    elif category == "network identity":
+        obj["NetworkSettings"]["Networks"] = {}
+    elif category == "network address":
+        del obj["NetworkSettings"]["Networks"]["test"]["IPAddress"]
+    inspect = Mock(return_value=obj)
+    if category == "container inspection":
+        inspect.side_effect = RuntimeError("private-diagnostic-secret")
+    monkeypatch.setattr(run, "inspect", inspect)
+    for stage in ("prepare", "create", "start", "migrate", "tests", "cleanup"):
+        monkeypatch.setattr(run, stage, Mock())
+    with pytest.raises(runner.VerificationError) as error:
+        run.execute()
+    assert category in str(error.value)
+    assert "private-diagnostic-secret" not in str(error.value)
+    assert "cleanup completed" in str(error.value)
+    assert "runner_sha256=" in str(error.value)
+    run.cleanup.assert_called_once()
+    run.migrate.assert_not_called()
+    run.tests.assert_not_called()
+
+
+def test_source_identity_hash_and_fallback(monkeypatch):
+    import re
+
+    assert re.fullmatch(r"[a-f0-9]{64}", runner.runner_source_hash())
+    monkeypatch.setattr(runner.Path, "read_bytes", Mock(side_effect=OSError("secret")))
+    assert runner.runner_source_hash() == "unavailable"
+
+
+@pytest.mark.parametrize("boundary", ["job", "launch", "communication"])
+def test_verifier_process_boundaries_suppress_details(monkeypatch, boundary):
+    if os.name != "nt":
+        pytest.skip("Windows process setup")
+    from app.discovery import windows_job
+
+    job = Mock()
+    monkeypatch.setattr(windows_job, "WindowsJob", Mock(return_value=job))
+    process = Mock()
+    monkeypatch.setattr(runner, "terminate_child", Mock())
+    popen = Mock(return_value=process)
+    monkeypatch.setattr(runner, "ContainedPopen", popen)
+    if boundary == "job":
+        windows_job.WindowsJob.side_effect = OSError("private-secret")
+    elif boundary == "launch":
+        popen.side_effect = OSError("private-secret")
+    else:
+        process.communicate.side_effect = UnicodeError("private-secret")
+    with pytest.raises(runner.RuntimeBoundaryError) as error:
+        runner.run_command(
+            ["powershell.exe", "-File", "verify-test-postgres-runtime.ps1"],
+            env={},
+            cwd=runner.ROOT,
+            timeout=10,
+        )
+    expected = (
+        "Windows Job Object setup" if boundary == "job" else "verifier launch or communication"
+    )
+    assert str(error.value) == expected
+    assert error.value.__suppress_context__
+    if boundary == "communication":
+        runner.terminate_child.assert_called_once_with(process, job)
+
+
 def test_environment_is_explicit_and_secrets_not_inherited():
     result = runner.controlled_environment(
         {
@@ -74,12 +161,215 @@ def test_failure_at_each_stage_prevents_later_work_and_cleans_up(monkeypatch, st
 
 def test_cleanup_failure_is_reported_even_when_tests_pass(monkeypatch):
     run = runner.VerificationRun("exact", env={})
+    run.creation_attempted = True
+    run.container_id = "a" * 64
+    run.network_id = "b" * 64
     for name in ("prepare", "create", "start", "verify_runtime", "migrate", "tests"):
         monkeypatch.setattr(run, name, lambda: None)
     monkeypatch.setattr(run, "cleanup", Mock(side_effect=RuntimeError("sensitive marker")))
-    with pytest.raises(runner.VerificationError, match="Cleanup incomplete") as error:
+    with pytest.raises(runner.VerificationError, match="Cleanup failed") as error:
         run.execute()
     assert "sensitive marker" not in str(error.value)
+    assert "resource removal not confirmed" in str(error.value)
+    assert f"container={run.container_id}" in str(error.value)
+    assert f"network={run.network_id}" in str(error.value)
+
+
+def test_runtime_assertion_parser_only_returns_allowlisted_names():
+    output = """[FAIL] Actual live data mount: password=do-not-report
+[FAIL] Healthcheck: connection=postgresql://secret@host/db
+[FAIL] Invented assertion: disclose this
+"""
+    assert runner._runtime_assertion_failures(output) == (
+        "Actual live data mount",
+        "Healthcheck",
+    )
+    error = runner.RuntimeVerificationError(1, runner._runtime_assertion_failures(output))
+    assert str(error) == (
+        "Runtime verifier failed (exit 1); failed checks: Actual live data mount, Healthcheck"
+    )
+    assert "do-not-report" not in str(error)
+    assert "postgresql://" not in str(error)
+    assert "Invented assertion" not in str(error)
+
+
+@pytest.mark.parametrize(
+    "message,label",
+    [
+        (
+            "Unexpected PostgreSQL command, entrypoint, PGDATA or connection override.",
+            "PostgreSQL startup configuration",
+        ),
+        (
+            "Running PostgreSQL process has unexpected PGDATA or command arguments.",
+            "PostgreSQL process configuration",
+        ),
+        (
+            "Actual PostgreSQL identity, data_directory or configuration paths "
+            "differ from disposable target.",
+            "PostgreSQL storage identity",
+        ),
+    ],
+)
+def test_fixed_storage_failure_diagnostics(message, label):
+    output = "arbitrary exception password=secret\r\n" + message + "\r\n"
+    names = runner._runtime_assertion_failures(output)
+    assert names == (label,)
+    report = str(runner.RuntimeVerificationError(1, names))
+    assert label in report
+    assert message not in report
+    assert "secret" not in report
+    # Extra text must not turn a near-match exception into a known failure.
+    assert runner._runtime_assertion_failures(message + " password=secret") == ()
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "",
+        "[FAIL]",
+        "[FAIL] :",
+        "[FAIL] Healthcheck",
+        "[FAIL] Unknown: secret",
+        "[FAIL] Healthcheck secret: secret",
+        "[PASS] Healthcheck: secret",
+        "arbitrary PowerShell exception: postgresql://user:secret@host/db",
+    ],
+)
+def test_malformed_and_unknown_diagnostics_remain_suppressed(output):
+    names = runner._runtime_assertion_failures(output)
+    assert names == ()
+    assert str(runner.RuntimeVerificationError(1, names)) == (
+        "Runtime verifier failed (exit 1); failed checks: no allowlisted assertion reported"
+    )
+
+
+@pytest.mark.parametrize("field", ["project", "container_id", "network_id"])
+@pytest.mark.parametrize("value", [None, 123, "", "secret\n[FAIL] Healthcheck:", "a" * 63])
+def test_invalid_resource_identifiers_are_unavailable(field, value):
+    run = runner.VerificationRun("exact", env={})
+    run.container_id = "a" * 64
+    run.network_id = "b" * 64
+    setattr(run, field, value)
+    report = runner._resource_identifiers(run)
+    label = {"project": "project", "container_id": "container", "network_id": "network"}[field]
+    assert f"{label}=unavailable" in report
+    assert "secret" not in report
+
+
+def test_missing_resource_identifiers_are_unavailable():
+    assert runner._resource_identifiers(object()) == (
+        "project=unavailable; container=unavailable; network=unavailable"
+    )
+
+
+def test_runtime_verifier_child_failure_preserves_only_named_assertions(monkeypatch):
+    class FailedProcess:
+        returncode = 1
+        pid = 1234
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def wait(self, timeout):
+            return self.returncode
+
+        def poll(self):
+            return self.returncode
+
+        def communicate(self, *, input, timeout):
+            assert input == "G"
+            assert timeout > 0
+            return (
+                "[FAIL] Actual live data mount: tmpfs check failed; password=hidden\n",
+                "postgresql://user:credential@host/database\n",
+            )
+
+    class NoopJob:
+        def __init__(self):
+            pass
+
+        def assign(self, _pid):
+            pass
+
+        def terminate_and_wait(self, _timeout):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(runner, "ContainedPopen", FailedProcess)
+    if os.name == "nt":
+        from app.discovery import windows_job
+
+        monkeypatch.setattr(windows_job, "WindowsJob", NoopJob)
+
+    with pytest.raises(runner.RuntimeVerificationError) as error:
+        runner.run_command(
+            ["powershell.exe", "-File", "scripts/verify-test-postgres-runtime.ps1"],
+            env={},
+            cwd=runner.ROOT,
+            timeout=10,
+        )
+    assert error.value.assertions == ("Actual live data mount",)
+    assert "password" not in str(error.value)
+    assert "postgresql://" not in str(error.value)
+
+
+def test_runtime_verification_failure_reports_ids_and_successful_cleanup(monkeypatch):
+    run = runner.VerificationRun("exact", env={})
+    run.creation_attempted = True
+    run.container_id = "a" * 64
+    run.network_id = "b" * 64
+    stages = ("prepare", "create", "start", "verify_runtime", "migrate", "tests")
+    for name in stages:
+        if name == "verify_runtime":
+            monkeypatch.setattr(
+                run,
+                name,
+                Mock(side_effect=runner.RuntimeVerificationError(1, ["Actual live data mount"])),
+            )
+        else:
+            monkeypatch.setattr(run, name, Mock())
+    cleanup = Mock()
+    monkeypatch.setattr(run, "cleanup", cleanup)
+
+    with pytest.raises(runner.VerificationError) as error:
+        run.execute()
+
+    message = str(error.value)
+    assert "Verification failed at verify_runtime" in message
+    assert "Actual live data mount" in message
+    assert f"project={run.project}" in message
+    assert f"container={run.container_id}" in message
+    assert f"network={run.network_id}" in message
+    assert "cleanup completed" in message
+    assert "password" not in message
+    assert "sensitive" not in message
+    cleanup.assert_called_once_with()
+    run.migrate.assert_not_called()
+    run.tests.assert_not_called()
+
+
+def test_successful_run_keeps_stage_results_and_reports_cleanup(monkeypatch, capsys):
+    run = runner.VerificationRun("exact", env={})
+    run.creation_attempted = True
+    run.container_id = "a" * 64
+    run.network_id = "b" * 64
+    for name in ("prepare", "create", "start", "verify_runtime", "migrate", "tests"):
+        monkeypatch.setattr(run, name, Mock())
+    monkeypatch.setattr(run, "cleanup", Mock())
+
+    run.execute()
+
+    output = capsys.readouterr().out
+    assert all(
+        f"PASS: {stage}" in output
+        for stage in ("prepare", "create", "start", "verify_runtime", "migrate", "tests")
+    )
+    assert f"PASS: exact disposable project removed: project={run.project}" in output
+    assert f"container={run.container_id}" in output
+    assert f"network={run.network_id}" in output
 
 
 class FakeProcess:
@@ -90,11 +380,21 @@ class FakeProcess:
         self.exited = False
         self.calls = []
 
-    def poll(self):
+    @property
+    def returncode(self):
         return 0 if self.exited else None
 
-    def communicate(self, timeout):
+    def wait(self, timeout):
         self.calls.append("reap")
+        if not self.exits_on_communicate:
+            raise subprocess.TimeoutExpired("synthetic-child", timeout)
+        self.exited = True
+        return 0
+
+    def poll(self):
+        return self.returncode
+
+    def communicate(self, timeout):
         if self.exits_on_communicate:
             self.exited = True
             return "", ""
@@ -198,58 +498,27 @@ def test_no_job_object_cannot_be_replaced_by_taskkill_success():
 
 
 def test_posix_process_group_emptiness_is_independently_verified(monkeypatch):
-    import signal
-
-    process = FakeProcess()
-    calls = []
-    kill_signal = getattr(signal, "SIGKILL", 9)
-    monkeypatch.setattr(signal, "SIGKILL", kill_signal, raising=False)
-
-    def probe(group_id, sig):
-        calls.append((group_id, sig))
-        if sig == 0:
-            raise ProcessLookupError
-        assert sig == kill_signal
-
-    monkeypatch.setattr(runner.os, "killpg", probe, raising=False)
-    runner.terminate_child(process, windows=False)
-    assert calls == [(process.pid, kill_signal), (process.pid, 0)]
-    assert process.calls == ["reap"]
-    assert process.poll() == 0
+    signal = Mock(side_effect=AssertionError("must not signal a numeric group"))
+    monkeypatch.setattr(runner.os, "killpg", signal, raising=False)
+    with pytest.raises(runner.ProcessTerminationError, match="unsupported"):
+        runner.terminate_child(FakeProcess(), windows=False)
+    signal.assert_not_called()
 
 
 def test_posix_group_still_present_withholds_cleanup_after_launcher_exit(monkeypatch):
-    import signal
-
-    process = FakeProcess()
-    calls = []
-    kill_signal = getattr(signal, "SIGKILL", 9)
-    monkeypatch.setattr(signal, "SIGKILL", kill_signal, raising=False)
-
-    def probe(group_id, sig):
-        calls.append((group_id, sig))
-
-    monkeypatch.setattr(runner.os, "killpg", probe, raising=False)
-    monkeypatch.setattr(runner, "PROCESS_GROUP_REAP_TIMEOUT_SECONDS", 0)
-    with pytest.raises(runner.ProcessTerminationError, match="(?i)process group remained active"):
-        runner.terminate_child(process, windows=False)
-    assert calls == [(process.pid, kill_signal), (process.pid, 0)]
-    assert process.calls == ["reap"]
-    assert process.poll() == 0
+    signal = Mock(side_effect=AssertionError("must not signal a numeric group"))
+    monkeypatch.setattr(runner.os, "killpg", signal, raising=False)
+    with pytest.raises(runner.ProcessTerminationError, match="unsupported"):
+        runner.terminate_child(FakeProcess(), windows=False)
+    signal.assert_not_called()
 
 
 def test_posix_group_probe_error_fails_closed(monkeypatch):
-    process = FakeProcess()
-    monkeypatch.setattr(
-        runner.os,
-        "killpg",
-        Mock(side_effect=[None, OSError("synthetic probe failure")]),
-        raising=False,
-    )
-    with pytest.raises(runner.ProcessTerminationError, match="emptiness check failed"):
-        runner.terminate_child(process, windows=False)
-    assert process.poll() == 0
-    assert process.calls == ["reap"]
+    signal = Mock(side_effect=AssertionError("must not signal a numeric group"))
+    monkeypatch.setattr(runner.os, "killpg", signal, raising=False)
+    with pytest.raises(runner.ProcessTerminationError, match="unsupported"):
+        runner.terminate_child(FakeProcess(), windows=False)
+    signal.assert_not_called()
 
 
 def test_taskkill_failure_does_not_skip_job_verification():
@@ -286,7 +555,7 @@ def test_child_remaining_alive_after_termination_is_unverified():
     def unsuccessful_fallback(*_args, **_kwargs):
         return subprocess.CompletedProcess(args="taskkill", returncode=1)
 
-    with pytest.raises(runner.ProcessTerminationError, match="reaping failed"):
+    with pytest.raises(runner.ProcessTerminationError, match="Process-handle wait failure"):
         runner.terminate_child(process, job, windows=True, taskkill_runner=unsuccessful_fallback)
 
 
@@ -299,7 +568,7 @@ def test_unverified_process_termination_blocks_database_cleanup(monkeypatch):
     )
     cleanup = Mock()
     monkeypatch.setattr(run, "cleanup", cleanup)
-    with pytest.raises(runner.VerificationError, match="Cleanup withheld"):
+    with pytest.raises(runner.VerificationError, match="Cleanup could not be verified"):
         run.execute()
     cleanup.assert_not_called()
 
@@ -640,3 +909,685 @@ def test_powershell_helper_does_not_claim_descendant_exit_after_root_exits():
     )
     assert result.returncode == 0, result.stderr
     assert "fails closed while a descendant" in result.stdout
+
+
+@pytest.mark.parametrize("interruption", [KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize("uncertain", [False, True])
+def test_communication_interruption_controls_cleanup(monkeypatch, capsys, interruption, uncertain):
+    if os.name != "nt":
+        pytest.skip("Windows launcher containment")
+    from app.discovery import windows_job
+
+    original = interruption("private-interruption")
+    process = Mock(pid=1234, returncode=0)
+    process.communicate.side_effect = [original, ("", "")]
+    process.wait.return_value = 0
+    process.poll.return_value = 0
+    job = Mock()
+    if uncertain:
+        job.terminate_and_wait.side_effect = KeyboardInterrupt("private-secondary")
+    monkeypatch.setattr(windows_job, "WindowsJob", Mock(return_value=job))
+    monkeypatch.setattr(runner, "ContainedPopen", Mock(return_value=process))
+    # The default taskkill callable is bound at import; replace only that boundary.
+    real_terminate = runner.terminate_child
+    monkeypatch.setattr(
+        runner,
+        "terminate_child",
+        lambda p, j: real_terminate(
+            p, j, windows=True, taskkill_runner=Mock(return_value=Mock(returncode=0))
+        ),
+    )
+    run = runner.VerificationRun("exact", env={})
+    for stage in ("prepare", "create", "start", "migrate", "tests", "cleanup"):
+        monkeypatch.setattr(run, stage, Mock())
+    monkeypatch.setattr(
+        run,
+        "verify_runtime",
+        lambda: runner.run_command(["verifier"], env={}, cwd=runner.ROOT, timeout=10),
+    )
+    expected = runner.VerificationError if uncertain else interruption
+    with pytest.raises(expected) as error:
+        run.execute()
+    if uncertain:
+        run.cleanup.assert_not_called()
+        assert run.process_cleanup_unverified
+        assert "private-" not in str(error.value)
+    else:
+        assert error.value is original
+        run.cleanup.assert_called_once()
+    run.migrate.assert_not_called()
+    run.tests.assert_not_called()
+    assert "cleanup completed" not in capsys.readouterr().out
+    job.terminate_and_wait.assert_called()
+    assert process.communicate.call_count == (1 if uncertain else 2)
+
+
+@pytest.mark.parametrize("interruption", [KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize("boundary", ["job", "taskkill", "reap", "close"])
+def test_interrupted_termination_fails_closed(interruption, boundary, monkeypatch):
+    process = FakeProcess()
+    job = FakeJob()
+    killer = Mock(return_value=Mock(returncode=0))
+    if boundary == "job":
+        job.outcomes = [interruption("private"), None]
+    elif boundary == "taskkill":
+        killer.side_effect = interruption("private")
+    elif boundary == "reap":
+        process.wait = Mock(side_effect=interruption("private"))
+    elif boundary == "close":
+        job.close_error = interruption("private")
+    with pytest.raises(runner.ProcessTerminationError) as error:
+        runner.terminate_child(process, job, windows=True, taskkill_runner=killer)
+    assert "private" not in str(error.value)
+    assert "cleanup prohibited" in str(error.value)
+    if boundary == "job":
+        assert job.calls.count("job-check") == 2
+
+
+@pytest.mark.parametrize("exception", [KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        "after_communication",
+        "before_reap",
+        "before_proof",
+        "before_permission",
+        "registration",
+        "handler",
+    ],
+)
+def test_statement_boundary_interruption_withholds_cleanup(monkeypatch, exception, boundary):
+    import inspect
+
+    from app.discovery import windows_job
+
+    process = Mock(pid=1234, returncode=0)
+    process.wait.return_value = 0
+    process.poll.return_value = 0
+    process.communicate.return_value = ("", "")
+    if boundary in {"before_reap", "before_proof"}:
+        process.communicate.side_effect = [KeyboardInterrupt(), ("", "")]
+    job = Mock()
+    if boundary == "handler":
+        process.communicate.side_effect = [KeyboardInterrupt(), ("", "")]
+        job.terminate_and_wait.side_effect = RuntimeError("private")
+    monkeypatch.setattr(windows_job, "WindowsJob", Mock(return_value=job))
+    monkeypatch.setattr(runner, "ContainedPopen", Mock(return_value=process))
+    actual = runner.terminate_child
+    monkeypatch.setattr(
+        runner,
+        "terminate_child",
+        lambda p, j: actual(
+            p, j, windows=True, taskkill_runner=Mock(return_value=Mock(returncode=0))
+        ),
+    )
+    functions = {
+        "registration": (runner._run_contained_command, "        if job:"),
+        "handler": (
+            runner.VerificationRun._execute,
+            "            self.process_cleanup_unverified = True",
+        ),
+        "after_communication": (runner._run_contained_command, "    if job:"),
+        "before_reap": (actual, "    reaped = False"),
+        "before_proof": (actual, "    tree_termination_confirmed = job_drained"),
+        "before_permission": (runner._verified_process_exit, "        state.uncertain = False"),
+    }
+    function, needle = functions[boundary]
+    source, start = inspect.getsourcelines(function)
+    target = start + next(i for i, line in enumerate(source) if line.rstrip() == needle)
+    hit = []
+
+    def trace(frame, event, arg):
+        if frame.f_code is function.__code__ and event == "line" and frame.f_lineno == target:
+            hit.append(True)
+            raise exception("private-interrupt")
+        return trace
+
+    run = runner.VerificationRun("exact", env={})
+    for name in ("prepare", "create", "start", "migrate", "tests", "cleanup"):
+        monkeypatch.setattr(run, name, Mock())
+    monkeypatch.setattr(run, "verify_runtime", lambda: run.call(["verifier"]))
+    old_trace = sys.gettrace()
+    try:
+        sys.settrace(trace)
+        expected = exception if boundary == "registration" else runner.VerificationError
+        with pytest.raises(expected):
+            run.execute()
+    finally:
+        sys.settrace(old_trace)
+    assert hit
+    if boundary == "registration":
+        run.cleanup.assert_called_once()
+    else:
+        run.cleanup.assert_not_called()
+    run.migrate.assert_not_called()
+    run.tests.assert_not_called()
+
+
+def test_unsupported_platform_never_launches(monkeypatch):
+    monkeypatch.setattr(runner.os, "name", "posix")
+    launch = Mock(side_effect=AssertionError("must not launch"))
+    monkeypatch.setattr(runner, "ContainedPopen", launch)
+    with pytest.raises(runner.VerificationError, match="requires Windows"):
+        runner.run_command(["unused"], env={}, cwd=".", timeout=1)
+    launch.assert_not_called()
+
+
+@pytest.mark.parametrize("boundary", ["creation", "assignment", "verification", "reaping"])
+def test_setup_and_exit_failures_withhold_database_cleanup(monkeypatch, boundary):
+    from app.discovery import windows_job
+
+    process = Mock(pid=1234, returncode=0)
+    process.communicate.return_value = ("", "")
+    process.wait.return_value = 0
+    process.poll.return_value = 0
+    job = Mock()
+    constructor = Mock(return_value=job)
+    if boundary == "creation":
+        constructor.side_effect = KeyboardInterrupt()
+    elif boundary == "assignment":
+        job.assign.side_effect = SystemExit()
+        process.communicate.side_effect = KeyboardInterrupt()
+    elif boundary == "verification":
+        job.terminate_and_wait.side_effect = RuntimeError("private")
+    else:
+        process.poll.return_value = None
+    monkeypatch.setattr(windows_job, "WindowsJob", constructor)
+    monkeypatch.setattr(runner, "ContainedPopen", Mock(return_value=process))
+    actual = runner.terminate_child
+    monkeypatch.setattr(
+        runner,
+        "terminate_child",
+        lambda p, j: actual(
+            p, j, windows=True, taskkill_runner=Mock(return_value=Mock(returncode=0))
+        ),
+    )
+    run = runner.VerificationRun("exact", env={})
+    for name in ("prepare", "create", "start", "migrate", "tests", "cleanup"):
+        monkeypatch.setattr(run, name, Mock())
+    monkeypatch.setattr(run, "verify_runtime", lambda: run.call(["verifier"]))
+    with pytest.raises(runner.VerificationError, match="Cleanup could not be verified"):
+        run.execute()
+    run.cleanup.assert_not_called()
+    run.migrate.assert_not_called()
+    run.tests.assert_not_called()
+
+
+def test_interruption_after_permission_transition_preserves_safe_cleanup(monkeypatch):
+    from app.discovery import windows_job
+
+    process = Mock(pid=1234, returncode=0)
+    process.communicate.return_value = ("", "")
+    process.wait.return_value = 0
+    process.poll.return_value = 0
+    job = Mock()
+    monkeypatch.setattr(windows_job, "WindowsJob", Mock(return_value=job))
+    monkeypatch.setattr(runner, "ContainedPopen", Mock(return_value=process))
+    actual = runner._verified_process_exit
+    original = KeyboardInterrupt()
+
+    def grant_then_interrupt():
+        actual()
+        raise original
+
+    monkeypatch.setattr(runner, "_verified_process_exit", grant_then_interrupt)
+    run = runner.VerificationRun("exact", env={})
+    for name in ("prepare", "create", "start", "migrate", "tests", "cleanup"):
+        monkeypatch.setattr(run, name, Mock())
+    monkeypatch.setattr(run, "verify_runtime", lambda: run.call(["verifier"]))
+    with pytest.raises(KeyboardInterrupt) as error:
+        run.execute()
+    assert error.value is original
+    job.terminate_and_wait.assert_called_once()
+    process.poll.assert_called_once()
+    run.cleanup.assert_called_once()
+    run.migrate.assert_not_called()
+
+
+class CreationInterrupt(BaseException):
+    pass
+
+
+def creation_scenario(monkeypatch, failure=None, *, late=False, invalid=False, absent=False):
+    run = runner.VerificationRun("exact", env={})
+    clock = [1000.0]
+    run.end = 1200.0
+    monkeypatch.setattr(runner.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        runner.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds)
+    )
+    monkeypatch.setattr(runner, "AMBIGUOUS_CREATE_DISCOVERY_SECONDS", 1)
+    commands = []
+    recorded = []
+    remaining = {"container": False, "network": False}
+    accepted = [False]
+
+    def docker(*args, **kwargs):
+        commands.append(args)
+        if args[0] == "compose":
+            assert run.creation_uncertain and run.creation_attempted
+            accepted[0] = True
+            if failure:
+                raise failure
+            return ""
+        if accepted[0] and not absent and (not late or clock[0] > 1000.0):
+            if not recorded:
+                remaining.update(container=True, network=True)
+                recorded.append(True)
+        if args[:2] == ("ps", "-aq"):
+            return "a" * 64 if remaining["container"] else ""
+        if args[:3] == ("network", "ls", "-q"):
+            return "b" * 64 if remaining["network"] else ""
+        if args[0] == "inspect" or args[:2] == ("network", "inspect"):
+            identifier = args[-1]
+            obj = resource(run, identifier)
+            if invalid:
+                obj["Config"]["Labels"][runner.RUN_LABEL] = "unowned"
+            return json.dumps([obj])
+        if args[:2] == ("rm", "-f"):
+            remaining["container"] = False
+            return ""
+        if args[:2] == ("network", "rm"):
+            remaining["network"] = False
+            return ""
+        if args[:2] == ("volume", "ls"):
+            return ""
+        raise AssertionError("unexpected Docker operation")
+
+    monkeypatch.setattr(run, "docker", docker)
+    return run, commands, remaining
+
+
+@pytest.mark.parametrize(
+    "failure", [KeyboardInterrupt(), SystemExit(), CreationInterrupt(), RuntimeError("private")]
+)
+def test_interrupted_create_reconciles_late_resources(monkeypatch, failure):
+    run, commands, remaining = creation_scenario(monkeypatch, failure, late=True)
+    with pytest.raises(type(failure)):
+        run.create()
+    assert run.creation_uncertain
+    assert run.container_id is None
+    run.cleanup()
+    assert (
+        commands.count(
+            (
+                "ps",
+                "-aq",
+                "--no-trunc",
+                "--filter",
+                f"label={runner.RUN_LABEL}={run.nonce}",
+                "--filter",
+                f"label=com.docker.compose.project={run.project}",
+            )
+        )
+        > 1
+    )
+    assert ("rm", "-f", "a" * 64) in commands
+    assert ("network", "rm", "b" * 64) in commands
+    assert not any(remaining.values())
+    assert not run.creation_uncertain
+
+
+def test_successful_create_records_validated_resources_before_resolution(monkeypatch):
+    run, commands, remaining = creation_scenario(monkeypatch)
+    original = run.inspect
+    observations = []
+
+    def inspect(*args, **kwargs):
+        observations.append(run.creation_uncertain)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(run, "inspect", inspect)
+    run.create()
+    assert observations and all(observations)
+    assert (run.container_id, run.network_id) == ("a" * 64, "b" * 64)
+    assert not run.creation_uncertain
+    run.cleanup()
+    assert not any(remaining.values())
+    assert ("rm", "-f", "a" * 64) in commands
+
+
+@pytest.mark.parametrize("invalid", [False, True])
+def test_unresolved_create_reports_manual_cleanup_without_deletion(monkeypatch, invalid):
+    run, commands, _ = creation_scenario(
+        monkeypatch, KeyboardInterrupt(), late=True, invalid=invalid, absent=not invalid
+    )
+    monkeypatch.setattr(run, "prepare", Mock())
+    monkeypatch.setattr(run, "migrate", Mock())
+    monkeypatch.setattr(run, "tests", Mock())
+    with pytest.raises(runner.VerificationError, match="Manual cleanup may be required"):
+        run.execute()
+    assert run.creation_uncertain
+    assert not any("rm" in args for args in commands)
+    run.migrate.assert_not_called()
+    run.tests.assert_not_called()
+
+
+def test_interruption_during_identity_recording_retains_uncertainty(monkeypatch):
+    run, commands, _ = creation_scenario(monkeypatch)
+    original = run.inspect
+
+    def inspect(identifier, **kwargs):
+        if kwargs.get("network"):
+            raise KeyboardInterrupt()
+        return original(identifier, **kwargs)
+
+    monkeypatch.setattr(run, "inspect", inspect)
+    with pytest.raises(KeyboardInterrupt):
+        run.create()
+    assert run.container_id == "a" * 64 and run.network_id is None
+    assert run.creation_uncertain
+    monkeypatch.setattr(run, "inspect", original)
+    run.cleanup()
+    assert ("rm", "-f", "a" * 64) in commands
+
+
+def test_process_uncertainty_prevents_creation_reconciliation(monkeypatch):
+    run, commands, _ = creation_scenario(monkeypatch, KeyboardInterrupt(), late=True)
+    with pytest.raises(KeyboardInterrupt):
+        run.create()
+    run.process_lifecycle.uncertain = True
+    before = list(commands)
+    with pytest.raises(runner.VerificationError, match="Unverified child process"):
+        run.cleanup()
+    assert commands == before
+
+
+def test_successful_child_then_uncertain_child_cannot_reuse_cleanup_permission(monkeypatch):
+    from app.discovery import windows_job
+
+    first = Mock(pid=1234, returncode=0)
+    first.communicate.return_value = ("", "")
+    first.wait.return_value = 0
+    first.poll.return_value = 0
+    second = Mock(pid=5678, returncode=0)
+    second.communicate.side_effect = [KeyboardInterrupt(), ("", "")]
+    second.wait.return_value = 0
+    second.poll.return_value = 0
+    good_job = Mock()
+    uncertain_job = Mock()
+    uncertain_job.terminate_and_wait.side_effect = RuntimeError("private")
+    monkeypatch.setattr(windows_job, "WindowsJob", Mock(side_effect=[good_job, uncertain_job]))
+    monkeypatch.setattr(runner, "ContainedPopen", Mock(side_effect=[first, second]))
+    real_terminate = runner.terminate_child
+    monkeypatch.setattr(
+        runner,
+        "terminate_child",
+        lambda p, j: real_terminate(
+            p, j, windows=True, taskkill_runner=Mock(return_value=Mock(returncode=0))
+        ),
+    )
+    run = runner.VerificationRun("exact", env={})
+    monkeypatch.setattr(run, "prepare", lambda: run.call(["first"]))
+    monkeypatch.setattr(run, "create", lambda: run.call(["second"]))
+    for stage in ("start", "verify_runtime", "migrate", "tests", "cleanup"):
+        monkeypatch.setattr(run, stage, Mock())
+    with pytest.raises(runner.VerificationError, match="Cleanup could not be verified"):
+        run.execute()
+    first.poll.assert_called_once()
+    good_job.terminate_and_wait.assert_called_once()
+    run.cleanup.assert_not_called()
+    run.start.assert_not_called()
+
+
+def test_successful_compose_without_visible_resources_remains_unresolved(monkeypatch):
+    run, commands, _ = creation_scenario(monkeypatch, absent=True)
+    with pytest.raises(runner.VerificationError, match="exactly one container and network"):
+        run.create()
+    assert run.creation_uncertain
+    with pytest.raises(runner.VerificationError, match="manual cleanup may be required"):
+        run.cleanup()
+    assert not any("rm" in args for args in commands)
+
+
+@pytest.mark.parametrize("failure", ["query", "short", "long", "termination", "deadline", "zero"])
+def test_windows_job_typed_verification_outcomes(monkeypatch, failure):
+    import ctypes
+
+    from app.discovery import windows_job
+
+    job = object.__new__(windows_job.WindowsJob)
+    job.handle = 123
+    job.api = Mock()
+
+    def query(handle, kind, address, size, returned):
+        accounting = ctypes.cast(address, ctypes.POINTER(windows_job._BasicAccounting)).contents
+        assert bytes(accounting) == bytes(size)
+        ctypes.cast(returned, ctypes.POINTER(windows_job.wintypes.DWORD)).contents.value = size + {
+            "short": -1,
+            "long": 1,
+        }.get(failure, 0)
+        accounting.active_processes = 0 if failure in {"zero", "short", "long"} else 1
+        return failure != "query"
+
+    job.api.QueryInformationJobObject.side_effect = query
+    job.api.TerminateJobObject.return_value = failure != "termination"
+    expected = {
+        "query": windows_job.JobActiveProcessQueryError,
+        "short": windows_job.JobActiveProcessQueryError,
+        "long": windows_job.JobActiveProcessQueryError,
+        "termination": windows_job.JobTerminationRequestError,
+        "deadline": windows_job.JobTerminationDeadlineError,
+    }
+    if failure == "zero":
+        job.terminate_and_wait(0)
+        job.api.TerminateJobObject.assert_not_called()
+    else:
+        with pytest.raises(expected[failure]) as error:
+            job.terminate_and_wait(0)
+        assert runner._job_failure_category(error.value) in {
+            "Job active-process query failure",
+            "Job termination-request failure",
+            "Job termination deadline expiry",
+        }
+        if failure in {"query", "short", "long"}:
+            job.api.TerminateJobObject.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["wait", "poll", "alive", "reap"])
+def test_independent_launcher_failure_blocks_cleanup(monkeypatch, failure):
+    process = Mock(pid=1234, returncode=0)
+    process.wait.return_value = 0
+    process.poll.return_value = 0
+    if failure == "wait":
+        process.wait.side_effect = OSError("private")
+    elif failure == "poll":
+        process.poll.side_effect = OSError("private")
+    elif failure == "alive":
+        process.poll.return_value = None
+    else:
+        process.wait.return_value = 1
+    run = runner.VerificationRun("exact", env={})
+    monkeypatch.setattr(
+        run,
+        "prepare",
+        lambda: runner.terminate_child(
+            process, Mock(), windows=True, taskkill_runner=Mock(return_value=Mock(returncode=0))
+        ),
+    )
+    cleanup = Mock()
+    monkeypatch.setattr(run, "cleanup", cleanup)
+    with pytest.raises(runner.VerificationError) as error:
+        run.execute()
+    cleanup.assert_not_called()
+    assert "private" not in str(error.value)
+    process.communicate.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "output_failure", [subprocess.TimeoutExpired("private", 5), OSError("private")]
+)
+def test_output_failure_after_handle_exit_is_not_process_uncertainty(output_failure):
+    process = Mock(pid=1234, returncode=0)
+    process.wait.return_value = 0
+    process.poll.return_value = 0
+    process.communicate.side_effect = output_failure
+    events = []
+    process.wait.side_effect = lambda **kw: events.append("wait") or 0
+    process.poll.side_effect = lambda: events.append("poll") or 0
+    process.communicate.side_effect = lambda **kw: (_ for _ in ()).throw(output_failure)
+    warning = runner.terminate_child(
+        process, Mock(), windows=True, taskkill_runner=Mock(return_value=Mock(returncode=1))
+    )
+    assert warning in {"output deadline expired", "output read failed"}
+    assert events == ["wait", "poll"]
+    for pipe in (process.stdin, process.stdout, process.stderr):
+        pipe.close.assert_called_once()
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_pipe_polling_has_bounded_eof_wait_without_reader_threads(monkeypatch, pending):
+    import io
+
+    process = object.__new__(runner.ContainedPopen)
+    process._child_created = False
+    process.args = ["synthetic"]
+    process.stdin = io.BytesIO()
+    process.stdout = io.BytesIO()
+    process.stderr = io.BytesIO()
+    process.poll = Mock(return_value=0)
+    process.wait = Mock(return_value=0)
+    monkeypatch.setattr(process, "_read_available", Mock(return_value=(b"", not pending)))
+    if pending:
+        with pytest.raises(subprocess.TimeoutExpired):
+            process.communicate(input="G", timeout=0)
+        process.wait.assert_not_called()
+    else:
+        assert process.communicate(input="G", timeout=1) == ("", "")
+        process.wait.assert_called_once()
+    assert not hasattr(process, "stdout_thread")
+    assert not hasattr(process, "stderr_thread")
+    runner._close_process_pipes(process)
+    assert process.stdout.closed and process.stderr.closed
+
+
+def test_pipe_output_overflow_is_explicit_and_memory_bounded(monkeypatch):
+    import io
+
+    process = object.__new__(runner.ContainedPopen)
+    process._child_created = False
+    process.args = ["synthetic"]
+    process.stdin = io.BytesIO()
+    process.stdout = io.BytesIO()
+    process.stderr = io.BytesIO()
+    process.OUTPUT_LIMIT = 2
+    monkeypatch.setattr(process, "_read_available", Mock(return_value=(b"abc", False)))
+    with pytest.raises(runner.OutputDrainError, match="output limit exceeded"):
+        process.communicate(input="G", timeout=1)
+    assert sum(map(len, process._captured)) == 0
+    runner._close_process_pipes(process)
+
+
+def test_output_drain_failure_preserves_verified_original_interruption(monkeypatch, capsys):
+    from app.discovery import windows_job
+
+    original = KeyboardInterrupt()
+    process = Mock(pid=1234, returncode=0)
+    process.wait.return_value = process.poll.return_value = 0
+    process.communicate.side_effect = [original, subprocess.TimeoutExpired("private", 5)]
+    job = Mock()
+    monkeypatch.setattr(windows_job, "WindowsJob", Mock(return_value=job))
+    monkeypatch.setattr(runner, "ContainedPopen", Mock(return_value=process))
+    actual = runner.terminate_child
+    monkeypatch.setattr(
+        runner,
+        "terminate_child",
+        lambda p, j: actual(
+            p, j, windows=True, taskkill_runner=Mock(return_value=Mock(returncode=1))
+        ),
+    )
+    run = runner.VerificationRun("exact", env={})
+    for stage in ("create", "start", "verify_runtime", "migrate", "tests", "cleanup"):
+        monkeypatch.setattr(run, stage, Mock())
+    monkeypatch.setattr(run, "prepare", lambda: run.call(["synthetic"]))
+    with pytest.raises(KeyboardInterrupt) as error:
+        run.execute()
+    assert error.value is original
+    run.cleanup.assert_called_once()
+    run.create.assert_not_called()
+    process.wait.assert_called_once()
+    output = capsys.readouterr().err
+    assert "output-draining failure" in output and "exit verified" in output
+    assert "private" not in output
+
+
+def test_pipe_close_failure_attempts_all_handles_and_is_sanitized():
+    process = Mock()
+    process.stdout.close.side_effect = OSError("private")
+    with pytest.raises(runner.OutputDrainError, match="handle closure failed") as error:
+        runner._close_process_pipes(process)
+    for pipe in (process.stdin, process.stdout, process.stderr):
+        pipe.close.assert_called_once()
+    assert "private" not in str(error.value)
+
+
+@pytest.mark.parametrize("output_kind", ["failed", "truncated"])
+@pytest.mark.parametrize("unsafe", [None, "job", "reaping", "ownership"])
+def test_incomplete_output_full_command_and_cleanup(monkeypatch, output_kind, unsafe):
+    import io
+
+    from app.discovery import windows_job
+
+    # Real polling/collection and command control flow, with only OS boundaries
+    # replaced. The launcher already has a cached zero exit status.
+    process = object.__new__(runner.ContainedPopen)
+    process._child_created = False
+    process.args = ["synthetic"]
+    process.pid = 1234
+    process.returncode = 0
+    process.stdin = io.BytesIO()
+    process.stdout = io.BytesIO()
+    process.stderr = io.BytesIO()
+    process.wait = Mock(return_value=0)
+    process.poll = Mock(return_value=0)
+    process.OUTPUT_LIMIT = 2
+    reader = Mock(return_value=(b"abc", False))
+    if output_kind == "failed":
+        reader.side_effect = OSError("private output marker")
+    monkeypatch.setattr(process, "_read_available", reader)
+    job = Mock()
+    if unsafe == "job":
+        job.terminate_and_wait.side_effect = windows_job.JobActiveProcessQueryError("private")
+    if unsafe == "reaping":
+        process.wait.side_effect = subprocess.TimeoutExpired("private", 5)
+    monkeypatch.setattr(windows_job, "WindowsJob", Mock(return_value=job))
+    monkeypatch.setattr(runner, "ContainedPopen", Mock(return_value=process))
+    actual_terminate = runner.terminate_child
+    monkeypatch.setattr(
+        runner,
+        "terminate_child",
+        lambda p, j: actual_terminate(
+            p, j, windows=True, taskkill_runner=Mock(return_value=Mock(returncode=0))
+        ),
+    )
+    run, commands = cleanup_run(monkeypatch)
+    if unsafe == "ownership":
+        obj = resource(run, run.container_id)
+        obj["Id"] = "c" * 64
+        monkeypatch.setattr(run, "inspect", lambda *args, **kwargs: obj)
+    for stage in ("prepare", "create", "start", "migrate", "tests"):
+        monkeypatch.setattr(run, stage, Mock())
+    monkeypatch.setattr(run, "verify_runtime", lambda: run.call(["synthetic"]))
+    with pytest.raises(runner.VerificationError) as error:
+        run.execute()
+    message = str(error.value)
+    assert "private" not in message
+    run.migrate.assert_not_called()
+    run.tests.assert_not_called()
+    assert process.output_state == output_kind
+    assert process.returncode == 0  # A cached successful exit cannot erase failure.
+    with pytest.raises(runner.OutputDrainError, match="output incomplete"):
+        process.communicate(timeout=1)
+    reader.assert_called_once()
+    removals = [args for args in commands if "rm" in args]
+    if unsafe is None:
+        assert "cleanup completed" in message
+        assert removals == [("rm", "-f", "a" * 64), ("network", "rm", "b" * 64)]
+        assert not run.process_lifecycle.uncertain
+        job.terminate_and_wait.assert_called_once()
+        process.wait.assert_called_once()
+        process.poll.assert_called_once()
+    else:
+        assert "cleanup completed" not in message
+        assert not removals
+        assert run.process_lifecycle.uncertain == (unsafe != "ownership")

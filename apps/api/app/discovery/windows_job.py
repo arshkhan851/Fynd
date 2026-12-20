@@ -51,6 +51,18 @@ class _BasicAccounting(ctypes.Structure):
     ]
 
 
+class JobTerminationRequestError(OSError):
+    """Windows rejected the termination request."""
+
+
+class JobActiveProcessQueryError(OSError):
+    """The active-process count could not be established."""
+
+
+class JobTerminationDeadlineError(TimeoutError):
+    """The Job Object did not reach zero active processes by its deadline."""
+
+
 class WindowsJob:
     """No breakaway; closing the job kills all members, including descendants."""
 
@@ -108,7 +120,7 @@ class WindowsJob:
         """Terminate every job member and wait until Windows reports none active."""
         deadline = time.monotonic() + timeout
         if not self.handle:
-            raise OSError("worker job handle is unavailable")
+            raise JobActiveProcessQueryError("worker job handle is unavailable")
         termination_requested = False
         while True:
             accounting = _BasicAccounting()
@@ -120,14 +132,16 @@ class WindowsJob:
                 ctypes.sizeof(accounting),
                 ctypes.byref(returned),
             ):
-                raise OSError("cannot verify worker job termination")
+                raise JobActiveProcessQueryError("cannot verify worker job termination")
+            if returned.value != ctypes.sizeof(accounting):
+                raise JobActiveProcessQueryError("invalid worker job accounting response length")
             if accounting.active_processes == 0:
                 return
             if not termination_requested and not self.api.TerminateJobObject(self.handle, 1):
-                raise OSError("cannot terminate worker job")
+                raise JobTerminationRequestError("cannot terminate worker job")
             termination_requested = True
             if time.monotonic() >= deadline:
-                raise TimeoutError("worker job processes did not exit")
+                raise JobTerminationDeadlineError("worker job processes did not exit")
             time.sleep(0.02)
 
     def close(self):

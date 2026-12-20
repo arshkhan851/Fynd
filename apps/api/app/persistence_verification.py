@@ -7,7 +7,7 @@ No production application modules or dotenv files are imported here.
 from __future__ import annotations
 
 import argparse
-import errno
+import hashlib
 import json
 import os
 import re
@@ -18,6 +18,8 @@ import sys
 import tempfile
 import time
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 from app.postgres_test_safety import reject_ambient_pg
@@ -28,8 +30,60 @@ RUN_LABEL = "fynd.persistence-verification"
 MODULE = "tests/test_discovery_persistence.py"
 
 
+class ProcessLifecycle:
+    """Cleanup permission starts closed before any child-creating operation."""
+
+    def __init__(self):
+        self.uncertain = False
+
+
+_active_lifecycle = ContextVar("persistence_process_lifecycle", default=None)
+
+
+def _verified_process_exit():
+    state = _active_lifecycle.get()
+    if state is not None:
+        state.uncertain = False
+
+
 class VerificationError(RuntimeError):
     pass
+
+
+class RuntimeBoundaryError(VerificationError):
+    def __init__(self, category):
+        allowed = {
+            "container inspection",
+            "container ownership",
+            "network identity",
+            "network address",
+            "verifier process setup",
+            "Windows Job Object setup",
+            "verifier launch or communication",
+        }
+        super().__init__(category if category in allowed else "unclassified runtime boundary")
+
+
+@contextmanager
+def runtime_boundary(category):
+    try:
+        yield
+    except (
+        ProcessTerminationError,
+        CommandTimeoutError,
+        RuntimeVerificationError,
+        RuntimeBoundaryError,
+    ):
+        raise
+    except Exception:
+        raise RuntimeBoundaryError(category) from None
+
+
+def runner_source_hash():
+    try:
+        return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    except Exception:
+        return "unavailable"
 
 
 TERMINATE_COMMAND_TIMEOUT_SECONDS = 5
@@ -49,133 +103,379 @@ class ProcessTerminationError(VerificationError):
 
 
 class CommandTimeoutError(VerificationError):
-    def __init__(self, overshoot_seconds):
+    def __init__(self, overshoot_seconds, *, output_failed=False):
         self.overshoot_seconds = max(0.0, overshoot_seconds)
         super().__init__(
             f"Child deadline exceeded; termination verified; "
             f"deadline overshoot={self.overshoot_seconds:.3f}s"
+            + ("; Pipe-reader/output-draining failure; output unavailable" if output_failed else "")
         )
 
 
-def wait_for_process_group_empty(process_group_id, timeout):
-    """Wait until POSIX confirms the isolated process group no longer exists.
+# Exact fixed messages emitted by the verifier's top-level stderr handler.
+# Never echo the matching line or use arbitrary exception text as a label.
+RUNTIME_FIXED_FAILURES = {
+    "Unexpected PostgreSQL command, entrypoint, PGDATA or connection override.": (
+        "PostgreSQL startup configuration"
+    ),
+    "Running PostgreSQL process has unexpected PGDATA or command arguments.": (
+        "PostgreSQL process configuration"
+    ),
+    (
+        "Actual PostgreSQL identity, data_directory or configuration paths "
+        "differ from disposable target."
+    ): "PostgreSQL storage identity",
+}
 
-    A successful SIGKILL request is not proof of exit. EPERM means the group
-    still exists but is not signalable; unsupported/error states fail closed.
+RUNTIME_ASSERTION_NAMES = frozenset(
+    {
+        "Docker daemon locality",
+        "Compose project identity",
+        "Compose service and test database identity",
+        "Required database password configured",
+        "Container ID",
+        "Container state",
+        "Host bind address",
+        "Selected host port",
+        "Internal PostgreSQL port",
+        "Configured/runtime binding agreement",
+        "Tmpfs configuration",
+        "Actual live data mount",
+        "Persistent volume/bind mounts",
+        "Healthcheck",
+        "Restart policy",
+        "Extra containers in project",
+    }
+    | set(RUNTIME_FIXED_FAILURES.values())
+)
+
+
+class RuntimeVerificationError(VerificationError):
+    """Safe runtime failure containing only allowlisted assertion names."""
+
+    def __init__(self, exit_code: int, assertions: list[str] | tuple[str, ...]):
+        self.exit_code = exit_code
+        self.assertions = tuple(name for name in assertions if name in RUNTIME_ASSERTION_NAMES)
+        detail = ", ".join(self.assertions) or "no allowlisted assertion reported"
+        super().__init__(f"Runtime verifier failed (exit {exit_code}); failed checks: {detail}")
+
+
+def _runtime_assertion_failures(output: str) -> tuple[str, ...]:
+    """Extract only known assertion names; discard all child-provided details."""
+    failures = []
+    for line in output.splitlines():
+        if line in RUNTIME_FIXED_FAILURES:
+            failures.append(RUNTIME_FIXED_FAILURES[line])
+        match = re.match(r"^\[FAIL\]\s+([^:]+):", line)
+        if match and match.group(1) in RUNTIME_ASSERTION_NAMES:
+            failures.append(match.group(1))
+    return tuple(dict.fromkeys(failures))
+
+
+def _is_runtime_verifier_command(args) -> bool:
+    return any(
+        str(argument).replace("\\", "/").rsplit("/", 1)[-1].casefold()
+        == "verify-test-postgres-runtime.ps1"
+        for argument in args
+    )
+
+
+def _resource_identifiers(run) -> str:
+    project = getattr(run, "project", None)
+    if not isinstance(project, str) or not re.fullmatch(r"fynd-persistence-[0-9a-f]{32}", project):
+        project = "unavailable"
+
+    def resource_id(value):
+        return (
+            value
+            if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
+            else "unavailable"
+        )
+
+    return (
+        f"project={project}; container={resource_id(getattr(run, 'container_id', None))}; "
+        f"network={resource_id(getattr(run, 'network_id', None))}"
+    )
+
+
+class OutputDrainError(VerificationError):
+    """Output collection failed; this does not assert that a process is alive."""
+
+
+def _job_failure_category(exc):
+    from app.discovery.windows_job import (
+        JobActiveProcessQueryError,
+        JobTerminationDeadlineError,
+        JobTerminationRequestError,
+    )
+
+    for kind, label in (
+        (JobTerminationRequestError, "Job termination-request failure"),
+        (JobActiveProcessQueryError, "Job active-process query failure"),
+        (JobTerminationDeadlineError, "Job termination deadline expiry"),
+    ):
+        if isinstance(exc, kind):
+            return label
+    return "Job containment verification failure"
+
+
+def _wait_launcher(process):
+    try:
+        status = process.wait(timeout=CHILD_REAP_TIMEOUT_SECONDS)
+    except BaseException:
+        raise ProcessTerminationError("Process-handle wait failure; cleanup prohibited") from None
+    try:
+        observed = process.poll()
+    except BaseException:
+        raise ProcessTerminationError(
+            "Launcher exit verification failure; cleanup prohibited"
+        ) from None
+    if observed is None:
+        raise ProcessTerminationError("Launcher exit verification failure; cleanup prohibited")
+    if status != observed or process.returncode != observed:
+        raise ProcessTerminationError("Launcher reaping failure; cleanup prohibited")
+
+
+class ContainedPopen(subprocess.Popen):
+    """Windows pipe polling: no output reader threads or temporary output files.
+
+    PeekNamedPipe reports currently available bytes. This object is the sole
+    reader, so ReadFile via os.read consumes only that amount. Synchronous OS
+    calls cannot be preempted, but polling and output memory are bounded.
     """
-    if not hasattr(os, "killpg"):
-        raise ProcessTerminationError("Process-group emptiness cannot be verified on this platform")
-    deadline = time.monotonic() + timeout
-    while True:
+
+    OUTPUT_LIMIT = 8 * 1024 * 1024  # per stream; overflow is a failure, never success
+
+    def _read_available(self, stream):
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        api = ctypes.WinDLL("kernel32", use_last_error=True)
+        peek = api.PeekNamedPipe
+        peek.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            ctypes.POINTER(wintypes.DWORD),
+            ctypes.c_void_p,
+        ]
+        peek.restype = wintypes.BOOL
+        available = wintypes.DWORD()
+        handle = msvcrt.get_osfhandle(stream.fileno())
+        if not peek(handle, None, 0, None, ctypes.byref(available), None):
+            if ctypes.get_last_error() == 109:  # ERROR_BROKEN_PIPE: all writers closed
+                return b"", True
+            raise OutputDrainError("Pipe-reader/output-draining failure")
+        if not available.value:
+            return b"", False
+        return os.read(stream.fileno(), min(available.value, 65536)), False
+
+    def communicate(self, input=None, timeout=None):
+        # Output failure is sticky, even after wait/poll caches a successful exit.
+        # Process containment and reaping are verified separately by the caller.
+        state = self.__dict__.get("output_state", "pending")
+        if state in {"failed", "truncated"}:
+            raise OutputDrainError("Pipe-reader/output-draining failure; output incomplete")
+        self.output_state = "pending"
         try:
-            os.killpg(process_group_id, 0)
-        except ProcessLookupError:
-            return
-        except PermissionError:
-            pass
-        except OSError as exc:
-            if exc.errno == errno.ESRCH:
-                return
-            if exc.errno != errno.EPERM:
-                raise ProcessTerminationError(
-                    "Process-group emptiness check failed; cleanup prohibited"
-                ) from None
-        if time.monotonic() >= deadline:
-            raise ProcessTerminationError("Process group remained active; cleanup prohibited")
-        time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
+            result = self._collect_output(input=input, timeout=timeout)
+        except BaseException:
+            if self.output_state != "truncated":
+                self.output_state = "failed"
+            raise
+        self.output_state = "complete"
+        return result
+
+    def _collect_output(self, input=None, timeout=None):
+        if timeout is None:
+            raise OutputDrainError("Unbounded output draining refused")
+        if not hasattr(self, "_captured"):
+            self._captured = [bytearray(), bytearray()]
+            self._eof = [False, False]
+        deadline = time.monotonic() + timeout
+        if self.stdin and not self.stdin.closed:
+            if input is not None:
+                if input != "G":
+                    raise OutputDrainError("Invalid launcher handshake")
+                if self.stdin.write(b"G") != 1:
+                    raise OutputDrainError("Launcher handshake write failure")
+            self.stdin.close()
+        elif input is not None:
+            raise OutputDrainError("Repeated launcher handshake refused")
+        while True:
+            for index, stream in enumerate((self.stdout, self.stderr)):
+                if self._eof[index]:
+                    continue
+                try:
+                    chunk, self._eof[index] = self._read_available(stream)
+                except Exception:
+                    raise OutputDrainError("Pipe-reader/output-draining failure") from None
+                if len(self._captured[index]) + len(chunk) > self.OUTPUT_LIMIT:
+                    self.output_state = "truncated"
+                    raise OutputDrainError(
+                        "Pipe-reader/output-draining failure: output limit exceeded"
+                    )
+                self._captured[index].extend(chunk)
+            if all(self._eof) and self.poll() is not None:
+                self.wait(timeout=max(0, deadline - time.monotonic()))
+                try:
+                    import locale
+
+                    encoding = locale.getencoding()
+                    return tuple(
+                        bytes(value).decode(encoding).replace("\r\n", "\n")
+                        for value in self._captured
+                    )
+                except Exception:
+                    raise OutputDrainError(
+                        "Pipe-reader/output-draining failure: decoding failed"
+                    ) from None
+            if time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(self.args, timeout)
+            time.sleep(min(0.01, max(0, deadline - time.monotonic())))
 
 
-def terminate_child(process, job=None, *, windows=None, taskkill_runner=subprocess.run) -> None:
+def _close_process_pipes(process):
+    # No reader threads use these handles in ContainedPopen. Attempt every close
+    # even if one fails; interruptions retain the lifecycle guard.
+    failure = None
+    interruption = None
+    for name in ("stdin", "stdout", "stderr"):
+        try:
+            stream = getattr(process, name, None)
+            if stream is not None:
+                stream.close()
+        except BaseException as exc:
+            if not isinstance(exc, Exception):
+                interruption = exc
+            failure = True
+    if interruption is not None:
+        raise interruption
+    if failure:
+        raise OutputDrainError(
+            "Pipe-reader/output-draining failure: handle closure failed"
+        ) from None
+
+
+def terminate_child(process, job=None, *, windows=None, taskkill_runner=subprocess.run):
     """Attempt termination and independently prove the complete worker tree exited.
 
     On Windows, taskkill is only a fallback attempt: cleanup requires a Job
-    Object reporting zero active processes. On POSIX, cleanup requires the OS
-    to report the isolated process group absent after the launcher is reaped.
-    If either proof is unavailable, callers must withhold database cleanup.
+    Object reporting zero active processes and launcher reaping. POSIX is
+    unsupported: process groups cannot contain descendants that change sessions.
+    If either Windows proof is unavailable, callers must withhold cleanup.
     """
     windows = os.name == "nt" if windows is None else windows
+    if not windows:
+        raise ProcessTerminationError(
+            "POSIX descendant containment is unsupported; cleanup prohibited"
+        )
     job_drained = False
-    process_group_empty = False
     termination_errors = []
+    # Finish bounded safety attempts after an interruption, but never authorize
+    # resource cleanup on the strength of an interrupted termination sequence.
+    interrupted = False
 
-    if windows:
-        if job is not None:
-            try:
-                job.terminate_and_wait(CHILD_REAP_TIMEOUT_SECONDS)
-                job_drained = True
-            except Exception:
-                termination_errors.append("job termination/reap failed")
+    if job is not None:
         try:
-            killer = taskkill_runner(
-                [
-                    str(
-                        Path(os.environ.get("SystemRoot", "C:\\Windows"))
-                        / "System32"
-                        / "taskkill.exe"
-                    ),
-                    "/PID",
-                    str(process.pid),
-                    "/T",
-                    "/F",
-                ],
-                capture_output=True,
-                timeout=TERMINATE_COMMAND_TIMEOUT_SECONDS,
-                check=False,
-            )
-            if killer.returncode != 0:
-                termination_errors.append("taskkill attempt failed")
-        except Exception:
+            job.terminate_and_wait(CHILD_REAP_TIMEOUT_SECONDS)
+            job_drained = True
+        except BaseException as exc:
+            interrupted = interrupted or not isinstance(exc, Exception)
+            termination_errors.append(_job_failure_category(exc))
+    try:
+        killer = taskkill_runner(
+            [
+                str(
+                    Path(os.environ.get("SystemRoot", "C:\\Windows")) / "System32" / "taskkill.exe"
+                ),
+                "/PID",
+                str(process.pid),
+                "/T",
+                "/F",
+            ],
+            capture_output=True,
+            timeout=TERMINATE_COMMAND_TIMEOUT_SECONDS,
+            check=False,
+        )
+        if killer.returncode != 0:
             termination_errors.append("taskkill attempt failed")
-        if job is not None and not job_drained:
-            try:
-                job.terminate_and_wait(CHILD_REAP_TIMEOUT_SECONDS)
-                job_drained = True
-            except Exception:
-                termination_errors.append("job termination/reap retry failed")
-        if job is None:
-            termination_errors.append("Windows Job Object unavailable")
-    else:
+    except BaseException as exc:
+        interrupted = interrupted or not isinstance(exc, Exception)
+        termination_errors.append("taskkill attempt failed")
+    if job is not None and not job_drained:
         try:
-            import signal
-
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            # The independent emptiness probe below will confirm this.
-            pass
-        except Exception:
-            termination_errors.append("process-group termination failed")
-
+            job.terminate_and_wait(CHILD_REAP_TIMEOUT_SECONDS)
+            job_drained = True
+        except BaseException as exc:
+            interrupted = interrupted or not isinstance(exc, Exception)
+            termination_errors.append(_job_failure_category(exc))
+    if job is None:
+        termination_errors.append("Windows Job Object unavailable")
     reaped = False
     try:
-        process.communicate(timeout=CHILD_REAP_TIMEOUT_SECONDS)
-        reaped = process.poll() is not None
-    except Exception:
-        termination_errors.append("child reaping failed")
+        _wait_launcher(process)
+        reaped = True
+    except BaseException as exc:
+        interrupted = interrupted or not isinstance(exc, Exception)
+        termination_errors.append(
+            str(exc) if isinstance(exc, ProcessTerminationError) else "Launcher reaping failure"
+        )
 
-    if windows:
-        tree_termination_confirmed = job_drained
-        if job is not None:
-            try:
-                job.close()
-            except Exception:
-                termination_errors.append("job handle close failed")
-    else:
+    tree_termination_confirmed = job_drained
+    if job is not None:
         try:
-            wait_for_process_group_empty(process.pid, PROCESS_GROUP_REAP_TIMEOUT_SECONDS)
-            process_group_empty = True
-        except ProcessTerminationError as exc:
-            termination_errors.append(str(exc))
-        tree_termination_confirmed = process_group_empty
-
-    if not tree_termination_confirmed or not reaped:
+            job.close()
+        except BaseException as exc:
+            interrupted = interrupted or not isinstance(exc, Exception)
+            termination_errors.append("job handle close failed")
+    if interrupted or not tree_termination_confirmed or not reaped:
+        try:
+            _close_process_pipes(process)
+        except BaseException:
+            termination_errors.append("Pipe-reader/output-draining failure")
         details = ", ".join(termination_errors) or "termination was not confirmed"
         raise ProcessTerminationError(
             f"Child process tree termination/reaping unverified for launcher PID {process.pid} "
             f"({details}); cleanup prohibited"
         ) from None
 
+    output_failed = None
+    try:
+        process.communicate(timeout=CHILD_REAP_TIMEOUT_SECONDS)
+    except Exception as exc:
+        output_failed = (
+            "output deadline expired"
+            if isinstance(exc, subprocess.TimeoutExpired)
+            else "output read failed"
+        )
+    finally:
+        _close_process_pipes(process)
+    # Output is not a process-exit proof. Return a fixed warning for callers
+    # whose command already failed, so they can preserve its original failure.
+    return output_failed
+
 
 def run_command(args, *, env, cwd, timeout):
+    if os.name != "nt":
+        raise VerificationError("Persistence verification requires Windows Job Object containment")
+    state = _active_lifecycle.get()
+    if state is None:
+        state = ProcessLifecycle()
+    if state.uncertain:
+        raise ProcessTerminationError("Previous child exit is unverified; cleanup prohibited")
+    token = _active_lifecycle.set(state)
+    # Set before Popen, including interruptions before its return/registration.
+    state.uncertain = True
+    try:
+        return _run_contained_command(args, env=env, cwd=cwd, timeout=timeout)
+    finally:
+        _active_lifecycle.reset(token)
+
+
+def _run_contained_command(args, *, env, cwd, timeout):
     """Run one bounded command; startup time consumes the supplied time budget.
 
     Process creation and Windows Job Object APIs are synchronous operating-system
@@ -189,66 +489,99 @@ def run_command(args, *, env, cwd, timeout):
     job = None
     process = None
     if os.name == "nt":
-        from app.discovery.windows_job import WindowsJob
+        with runtime_boundary("Windows Job Object setup"):
+            from app.discovery.windows_job import WindowsJob
 
-        job = WindowsJob()
+            job = WindowsJob()
         # Gate the launcher on stdin until job assignment; no command can start
         # early and create descendants outside the job.
-        gate = "import sys,subprocess; sys.stdin.read(1); sys.exit(subprocess.call(sys.argv[1:]))"
-        args = [sys.executable, "-I", "-B", "-c", gate, *args]
+        gate = (
+            "import sys,subprocess; "
+            "sys.exit(subprocess.call(sys.argv[1:]) if sys.stdin.read(1) == 'G' else 1)"
+        )
+        args = [sys.executable, "-I", "-S", "-B", "-c", gate, *args]
     try:
-        process = subprocess.Popen(
+        process = ContainedPopen(
             args,
             env=env,
             cwd=cwd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             stdin=subprocess.PIPE,
-            text=True,
+            text=False,
+            bufsize=0,
             start_new_session=os.name != "nt",
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
         if job:
-            job.assign(process.pid)
+            with runtime_boundary("Windows Job Object setup"):
+                job.assign(process.pid)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise subprocess.TimeoutExpired(args, timeout)
-        stdout, _ = process.communicate(input="G", timeout=remaining)
+        stdout, stderr = process.communicate(input="G", timeout=remaining)
     except subprocess.TimeoutExpired:
+        output_failure = None
         if process is not None:
             try:
-                terminate_child(process, job)
+                output_failure = terminate_child(process, job)
+                _verified_process_exit()
             except ProcessTerminationError as exc:
                 overshoot = max(0.0, time.monotonic() - deadline)
                 raise ProcessTerminationError(
                     f"{exc}; deadline overshoot={overshoot:.3f}s"
                 ) from None
-        raise CommandTimeoutError(time.monotonic() - deadline) from None
+        raise CommandTimeoutError(
+            time.monotonic() - deadline, output_failed=bool(output_failure)
+        ) from None
     except ProcessTerminationError:
         raise
-    except Exception:
+    except BaseException as exc:
         if process is not None:
-            terminate_child(process, job)
+            output_failure = terminate_child(process, job)
+            _verified_process_exit()
+            if output_failure:
+                print(
+                    "Pipe-reader/output-draining failure; containment and launcher exit verified",
+                    file=sys.stderr,
+                )
         elif job is not None:
             try:
                 job.close()
-            except Exception:
+            except BaseException:
                 raise ProcessTerminationError(
                     "Child launcher was not created but Job Object cleanup is unverified"
                 ) from None
+        if not isinstance(exc, Exception):
+            raise
+        if isinstance(exc, (RuntimeBoundaryError, OutputDrainError)):
+            raise exc from None
+        if _is_runtime_verifier_command(args):
+            raise RuntimeBoundaryError("verifier launch or communication") from None
         raise VerificationError("Child execution failed; details suppressed") from None
     if job:
         try:
             job.terminate_and_wait(CHILD_REAP_TIMEOUT_SECONDS)
             job.close()
-        except Exception:
+        except BaseException as exc:
             # A failed normal close may leave descendants alive. Use both
             # termination paths; refuse cleanup if neither can be verified.
             terminate_child(process, job)
+            _verified_process_exit()
+            if not isinstance(exc, Exception):
+                raise
             raise VerificationError(
                 "Child completed but containment cleanup failed; descendants terminated"
             ) from None
+    _wait_launcher(process)
+    _close_process_pipes(process)
+    _verified_process_exit()
+    if process.__dict__.get("output_state", "complete") != "complete":
+        raise OutputDrainError("Child output incomplete; command success cannot be established")
     if process.returncode:
+        if _is_runtime_verifier_command(args):
+            assertions = _runtime_assertion_failures(f"{stdout}\n{stderr}")
+            raise RuntimeVerificationError(process.returncode, assertions) from None
         raise VerificationError(
             f"Child command failed (exit {process.returncode}); output suppressed"
         )
@@ -311,6 +644,7 @@ class VerificationRun:
         self.creation_uncertain = False
         self.creation_observed_after_ambiguity = False
         self.process_cleanup_unverified = False
+        self.process_lifecycle = ProcessLifecycle()
         self.end = time.monotonic() + seconds
         self.work_end = self.end - 60  # Reserve cleanup and ambiguous-create discovery time.
         self.stage = "configuration"
@@ -318,9 +652,13 @@ class VerificationRun:
     def call(self, args, *, cleanup=False, limit=30, cwd=ROOT, deadline=None):
         if deadline is None:
             deadline = self.end if cleanup else self.work_end
-        return self.command(
-            args, env=self.env, cwd=cwd, timeout=min(limit, deadline - time.monotonic())
-        )
+        token = _active_lifecycle.set(self.process_lifecycle)
+        try:
+            return self.command(
+                args, env=self.env, cwd=cwd, timeout=min(limit, deadline - time.monotonic())
+            )
+        finally:
+            _active_lifecycle.reset(token)
 
     def docker(self, *args, cleanup=False, limit=30, deadline=None):
         prefix = ["docker"] + (["--context", self.context] if self.context else [])
@@ -414,6 +752,9 @@ class VerificationRun:
         with tempfile.TemporaryDirectory(prefix="fynd-compose-") as directory:
             path = Path(directory) / "ownership.json"
             path.write_text(json.dumps(override), encoding="utf-8")
+            # Daemon-side work may survive CLI termination. Record uncertainty
+            # before the request, independently of exception handling.
+            self.creation_uncertain = True
             self.creation_attempted = True
             try:
                 self.docker(
@@ -432,9 +773,6 @@ class VerificationRun:
                     "db",
                     limit=60,
                 )
-            except Exception:
-                self.creation_uncertain = True
-                raise
             finally:
                 self.discover_owned(cleanup=True)
                 if self.creation_uncertain:
@@ -442,6 +780,8 @@ class VerificationRun:
         if not self.container_id or not self.network_id:
             raise VerificationError("Creation did not yield exactly one container and network")
         self.assert_no_project_volumes()
+        # Successful command plus validated, recorded container and network.
+        self.creation_uncertain = False
 
     def assert_no_project_volumes(self, *, cleanup=False):
         volumes = self.docker(
@@ -467,21 +807,26 @@ class VerificationRun:
         raise VerificationError("Database health deadline expired")
 
     def verify_runtime(self):
-        obj = self.inspect(self.container_id)
-        assert_owned(obj, resource_id=self.container_id, project=self.project, nonce=self.nonce)
-        networks = list(obj.get("NetworkSettings", {}).get("Networks", {}).values())
-        if len(networks) != 1 or networks[0].get("NetworkID") != self.network_id:
-            raise VerificationError("Unexpected container network identity")
-        address = networks[0]["IPAddress"]
+        with runtime_boundary("container inspection"):
+            obj = self.inspect(self.container_id)
+        with runtime_boundary("container ownership"):
+            assert_owned(obj, resource_id=self.container_id, project=self.project, nonce=self.nonce)
+        with runtime_boundary("network identity"):
+            networks = list(obj.get("NetworkSettings", {}).get("Networks", {}).values())
+            if len(networks) != 1 or networks[0].get("NetworkID") != self.network_id:
+                raise VerificationError("Unexpected container network identity")
+        with runtime_boundary("network address"):
+            address = networks[0]["IPAddress"]
         self.env["FYND_TEST_PG_SERVER_ADDR"] = address
         self.env["DOCKER_CONTEXT"] = self.context
-        powershell = str(
-            Path(self.env["SystemRoot"])
-            / "System32"
-            / "WindowsPowerShell"
-            / "v1.0"
-            / "powershell.exe"
-        )
+        with runtime_boundary("verifier process setup"):
+            powershell = str(
+                Path(self.env["SystemRoot"])
+                / "System32"
+                / "WindowsPowerShell"
+                / "v1.0"
+                / "powershell.exe"
+            )
         self.call(
             [
                 powershell,
@@ -536,7 +881,7 @@ class VerificationRun:
     def cleanup(self):
         if not self.creation_attempted:
             return
-        if self.process_cleanup_unverified:
+        if self.process_cleanup_unverified or self.process_lifecycle.uncertain:
             raise VerificationError("Unverified child process prevents database resource cleanup")
 
         if self.creation_uncertain and not self.creation_observed_after_ambiguity:
@@ -583,17 +928,28 @@ class VerificationRun:
                 "Unexpected persistent storage was preserved; cleanup requires review"
             )
         if self.creation_uncertain and not self.creation_observed_after_ambiguity:
-            raise VerificationError(
-                "Creation remained ambiguous; no owned resources were conclusively discovered"
-            )
+            raise VerificationError("Creation remained ambiguous; manual cleanup may be required")
+
+        # Removal and final project-resource checks completed successfully.
+        self.creation_uncertain = False
 
     def execute(self):
+        token = _active_lifecycle.set(self.process_lifecycle)
+        try:
+            return self._execute()
+        finally:
+            _active_lifecycle.reset(token)
+
+    def _execute(self):
         failure = None
+        source_identity = "runner_sha256=" + runner_source_hash()
         try:
             for stage in ("prepare", "create", "start", "verify_runtime", "migrate", "tests"):
                 self.stage = stage
                 getattr(self, stage)()
                 print(f"PASS: {stage}", flush=True)
+        except (RuntimeVerificationError, RuntimeBoundaryError, OutputDrainError) as exc:
+            failure = VerificationError(f"Verification failed at {self.stage}; {exc}")
         except ProcessTerminationError as exc:
             failure = VerificationError(
                 f"Verification failed at {self.stage}; child termination unverified: {exc}"
@@ -604,28 +960,31 @@ class VerificationRun:
         except Exception:
             failure = VerificationError(f"Verification failed at {self.stage}; details suppressed")
         finally:
-            if self.process_cleanup_unverified:
+            if self.process_cleanup_unverified or self.process_lifecycle.uncertain:
                 raise VerificationError(
-                    f"Cleanup withheld for project {self.project}: child process termination "
-                    f"is unverified. {failure or 'Inspect the exact recorded process manually.'}"
+                    f"Cleanup could not be verified; subprocess lifecycle is unresolved; "
+                    f"{_resource_identifiers(self)}; {source_identity}; "
+                    f"{failure or 'inspect the exact recorded process manually.'}"
                 ) from None
             try:
                 self.cleanup()
             except CommandTimeoutError as exc:
                 raise VerificationError(
-                    f"Cleanup incomplete/unverified for project {self.project}; "
-                    f"container={self.container_id}; network={self.network_id}; "
-                    f"verification stage={self.stage}; {exc}"
+                    f"Cleanup could not be verified; verification stage={self.stage}; "
+                    f"{_resource_identifiers(self)}; {source_identity}; {exc}"
                 ) from None
             except Exception:
                 raise VerificationError(
-                    f"Cleanup incomplete/unverified for project {self.project}; "
-                    f"container={self.container_id}; network={self.network_id}; "
-                    f"verification stage={self.stage}. No unrelated resources were selected."
+                    f"Cleanup failed; resource removal not confirmed; "
+                    f"verification stage={self.stage}; {_resource_identifiers(self)}; "
+                    f"{source_identity}. "
+                    "Manual cleanup may be required. No unrelated resources were selected."
                 ) from None
         if failure:
-            raise failure from None
-        print(f"PASS: exact disposable project removed: {self.project}")
+            raise VerificationError(
+                f"{failure}; cleanup completed; {_resource_identifiers(self)}; {source_identity}"
+            ) from None
+        print(f"PASS: exact disposable project removed: {_resource_identifiers(self)}")
 
 
 def main():
