@@ -6,10 +6,11 @@ database. It requires Windows Docker Desktop's local `desktop-linux` context and
 an already present `postgres:17.6` image. It does not pull images.
 
 From `apps/web`, install the locked development dependencies with `npm ci`, then
-`npx playwright install chromium`. From the repository root run:
+`npx playwright install chromium` (dependency installation requires separate approval).
+From `apps/api`, run the scoped, guarded runner with the reviewed exact revision:
 
 ```powershell
-.\apps\api\.venv\Scripts\python.exe -B apps/api/tests/run_lifecycle_e2e.py
+.\.venv\Scripts\python.exe -B -m app.persistence_verification --execute --revision a619d34e7b20 --suite browser --timeout-seconds 1200
 ```
 
 The harness allocates loopback ports, generates temporary credentials in memory,
@@ -19,8 +20,11 @@ absence of persistent mounts. It sets the explicit `FYND_MIGRATION_*` identity,
 `FYND_TEST_PG_SERVER_PORT`. The guarded migration runner checks live identity before
 applying existing migrations. No development database configuration is reused.
 
-It runs the relevant backend regression/concurrency tests before seeding browser
-fixtures; builds Next; starts both servers on loopback; and executes Playwright.
+It applies only the explicit migration target, seeds browser fixtures, builds Next,
+starts both servers on loopback and executes only `e2e/lifecycle.spec.ts`.
+No unrelated backend regressions run in browser mode. There are no automatic retries.
+`tests/run_lifecycle_e2e.py` is now an internal contained worker, not an independent
+Docker/migration orchestrator. Direct invocation without job containment is refused.
 The frontend receives `API_BASE_URL`; the API receives the matching `CORS_ORIGINS`.
 `FYND_E2E_WEB_URL`, `FYND_E2E_API_URL` and a random `FYND_E2E_KEY` are harness-only.
 Next is preloaded with `e2e/no-dotenv.mjs` to prevent reading local dotenv files.
@@ -36,13 +40,17 @@ Do not expose this app beyond loopback or use it with a non-disposable target.
 
 The browser scenarios cover correction, before/after review, approval, rejection,
 real stale-revision conflict, cancellation, removal, restoration, search/category
-filtering, saved tombstones, ownership, admin authorization and session loss.
+filtering, saved tombstones, ownership, admin authorization, session refresh and logout.
+Logout checks restore the original cookie only in memory to verify server revocation.
 External browser requests are blocked. No source collection or model inference runs.
 Trace/video are disabled to avoid recording magic links. The final mobile screenshot
 contains fixture listing data only and is saved under ignored `apps/web/test-results`.
 
-Servers and only the exact Compose project are removed in `finally`, including on
-test failure. Cleanup checks for remaining project containers, networks and volumes.
+The worker, servers, build and browser processes inherit the runner's non-breakaway
+Windows Job Object. The outer runner verifies zero active processes and launcher
+reaping before removing ownership-checked container and network IDs. It never uses
+project-wide `compose down`. Cleanup checks for remaining project containers,
+networks and volumes, and is withheld when process exit or ownership is uncertain.
 If the harness process itself is forcibly terminated, cleanup is not guaranteed:
 record the printed project identity and inspect that exact project before any removal.
 

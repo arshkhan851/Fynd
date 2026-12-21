@@ -13,6 +13,85 @@ import pytest
 from app import persistence_verification as runner
 
 
+@pytest.mark.parametrize("suite", ["persistence", "phase3f"])
+def test_explicit_suite_selection(monkeypatch, suite):
+    run = runner.VerificationRun("a619d34e7b20", env={}, suite=suite)
+    monkeypatch.setattr(run, "verify_runtime", Mock())
+    run.call = Mock(return_value="1 passed in 0.1s")
+    run.tests()
+    assert [c.args[0][-1] for c in run.call.call_args_list] == list(runner.SUITES[suite])
+    run.verify_runtime.assert_called_once()
+
+
+def test_unknown_suite_and_module_rejected():
+    with pytest.raises(runner.VerificationError, match="Unknown verification suite"):
+        runner.VerificationRun("exact", env={}, suite="all")
+    run = runner.VerificationRun("exact", env={})
+    run.call = Mock()
+    with pytest.raises(runner.VerificationError, match="Unexpected test module"):
+        run.test_module("tests/test_competitions.py")
+    run.call.assert_not_called()
+
+
+@pytest.mark.parametrize("suite", ["phase3f", "browser"])
+@pytest.mark.parametrize(
+    "stage", ["prepare", "create", "start", "verify_runtime", "migrate", "tests"]
+)
+def test_scoped_failure_blocks_later_work_and_cleans_up(monkeypatch, suite, stage):
+    run = runner.VerificationRun("exact", env={}, suite=suite)
+    stages = ["prepare", "create", "start", "verify_runtime", "migrate", "tests"]
+    for name in stages + ["cleanup"]:
+        monkeypatch.setattr(run, name, Mock())
+    getattr(run, stage).side_effect = runner.VerificationError("private")
+    with pytest.raises(runner.VerificationError, match="cleanup completed"):
+        run.execute()
+    for name in stages[stages.index(stage) + 1 :]:
+        getattr(run, name).assert_not_called()
+    run.cleanup.assert_called_once()
+
+
+def test_browser_scope_uses_contained_worker_only(monkeypatch):
+    run = runner.VerificationRun("exact", env={}, suite="browser")
+    monkeypatch.setattr(run, "verify_runtime", Mock())
+    run.call = Mock(return_value="FYND_BROWSER_LIFECYCLE_PASSED\n")
+    run.tests()
+    assert run.call.call_args.args[0] == [
+        sys.executable,
+        "-B",
+        "-m",
+        "tests.run_lifecycle_e2e",
+        "--contained-worker",
+    ]
+    run.verify_runtime.assert_called_once()
+
+
+@pytest.mark.parametrize("output", ["", "8 skipped", "prefix FYND_BROWSER_LIFECYCLE_PASSED"])
+def test_browser_requires_exact_success_marker(monkeypatch, output):
+    run = runner.VerificationRun("exact", env={}, suite="browser")
+    monkeypatch.setattr(run, "verify_runtime", Mock())
+    run.call = Mock(return_value=output)
+    with pytest.raises(runner.VerificationError, match="success was not confirmed"):
+        run.tests()
+
+
+def test_browser_commands_have_no_migrations_or_unrelated_specs():
+    from tests.run_lifecycle_e2e import browser_commands
+
+    commands = browser_commands("node", 31001, 31002)
+    assert commands[-1][-2:] == ["test", "e2e/lifecycle.spec.ts"]
+    assert "--no-access-log" in commands[0]
+    assert "127.0.0.1" in commands[0] and "127.0.0.1" in commands[2]
+    assert not any("migration_runner" in command or "pytest" in command for command in commands)
+
+
+def test_browser_worker_refuses_uncontained_invocation(monkeypatch):
+    from tests import run_lifecycle_e2e as worker
+
+    monkeypatch.setattr(sys, "argv", ["worker"])
+    with pytest.raises(RuntimeError, match="guarded browser suite"):
+        worker.require_containment()
+
+
 def resource(run, identifier, *, network=False):
     labels = {
         runner.RUN_LABEL: run.nonce,
@@ -1755,3 +1834,81 @@ def test_incomplete_output_full_command_and_cleanup(monkeypatch, output_kind, un
         assert "cleanup completed" not in message
         assert not removals
         assert run.process_lifecycle.uncertain == (unsafe != "ownership")
+
+
+@pytest.mark.parametrize(
+    "failure", ["identity", "api_start", "build", "web_start", "playwright", None]
+)
+def test_browser_worker_gates_and_scopes_execution(monkeypatch, failure, capsys):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import sqlalchemy
+
+    from app import migration_safety
+    from tests import run_lifecycle_e2e as worker
+
+    monkeypatch.setattr(worker, "require_containment", Mock())
+    monkeypatch.setattr(
+        worker.os,
+        "environ",
+        {
+            "FYND_MIGRATION_TARGET": "test",
+            "DATABASE_URL": "unused-mocked-target",
+            "FYND_TEST_PG_HOST_PORT": "31000",
+        },
+    )
+    monkeypatch.setattr(
+        migration_safety, "validate_configuration", Mock(return_value=SimpleNamespace(url="unused"))
+    )
+    identity = Mock(side_effect=RuntimeError("private") if failure == "identity" else None)
+    monkeypatch.setattr(migration_safety, "verify_identity", identity)
+    engine = MagicMock()
+    monkeypatch.setattr(sqlalchemy, "create_engine", Mock(return_value=engine))
+    monkeypatch.setattr(worker, "port", Mock(side_effect=[31001, 31002]))
+    monkeypatch.setattr(worker.shutil, "which", Mock(return_value="node"))
+    popen = Mock()
+    monkeypatch.setattr(worker.subprocess, "Popen", popen)
+    waits = Mock(
+        side_effect=[RuntimeError("private")]
+        if failure == "api_start"
+        else [None, RuntimeError("private")]
+        if failure == "web_start"
+        else None
+    )
+    monkeypatch.setattr(worker, "wait_http", waits)
+    stats = {"expected": 8, "unexpected": 0, "skipped": 0, "flaky": 0}
+    result = SimpleNamespace(returncode=0, stdout=json.dumps({"stats": stats}))
+    calls = Mock(
+        side_effect=[RuntimeError("private")]
+        if failure == "build"
+        else [result, RuntimeError("private")]
+        if failure == "playwright"
+        else None,
+        return_value=result,
+    )
+    monkeypatch.setattr(worker.subprocess, "run", calls)
+    if failure:
+        with pytest.raises(RuntimeError, match="private"):
+            worker.main()
+        assert "FYND_BROWSER_LIFECYCLE_PASSED" not in capsys.readouterr().out
+    else:
+        worker.main()
+        assert "FYND_BROWSER_LIFECYCLE_PASSED" in capsys.readouterr().out
+    engine.dispose.assert_called_once()
+    if failure == "identity":
+        popen.assert_not_called()
+    for call in calls.call_args_list:
+        assert "migration_runner" not in call.args[0]
+        assert "pytest" not in call.args[0]
+        assert call.kwargs["timeout"] <= 360
+    if failure in {"identity", "api_start", "build", "web_start"}:
+        assert not any("--reporter=json" in call.args[0] for call in calls.call_args_list)
+
+
+def test_test_reporting_does_not_emit_parameters_or_failure_bodies(capsys):
+    module = runner.MODULE
+    runner.report_test_results(
+        module, f"{module}::test_example[private-token] FAILED [100%]\nsecret traceback"
+    )
+    assert capsys.readouterr().out == f"{module}::test_example FAILED\n"

@@ -28,6 +28,28 @@ ROOT = Path(__file__).resolve().parents[3]
 API = ROOT / "apps" / "api"
 RUN_LABEL = "fynd.persistence-verification"
 MODULE = "tests/test_discovery_persistence.py"
+QA_MODULES = (
+    "tests/test_auth_token_lifecycle_integration.py",
+    "tests/test_auth_rate_limit_integration.py",
+    "tests/test_auth_email_delivery_integration.py",
+    MODULE,
+    "tests/test_discovery_persistence_authorization.py",
+)
+SUITES = {"persistence": (MODULE,), "phase3f": QA_MODULES, "browser": ()}
+
+
+def report_test_results(module, output):
+    """Emit fixed outcomes only, never assertion bodies or parameter values."""
+    if module not in QA_MODULES:
+        return
+    for line in output.splitlines():
+        match = re.fullmatch(
+            re.escape(module) + r"::(test_[A-Za-z0-9_]+)(?:\[[^\r\n]*\])? "
+            r"(PASSED|FAILED|ERROR|SKIPPED)\s*(?:\[\s*\d+%\])?",
+            line.strip(),
+        )
+        if match:
+            print(f"{module}::{match[1]} {match[2]}", flush=True)
 
 
 class ProcessLifecycle:
@@ -587,10 +609,17 @@ def _run_contained_command(args, *, env, cwd, timeout):
     _verified_process_exit()
     if process.__dict__.get("output_state", "complete") != "complete":
         raise OutputDrainError("Child output incomplete; command success cannot be established")
+    if "pytest" in args and args[-1] in QA_MODULES:
+        report_test_results(args[-1], stdout)
     if process.returncode:
         if _is_runtime_verifier_command(args):
             assertions = _runtime_assertion_failures(f"{stdout}\n{stderr}")
             raise RuntimeVerificationError(process.returncode, assertions) from None
+        if "tests.run_lifecycle_e2e" in args:
+            stages = {"identity", "api_start", "build", "web_start", "playwright"}
+            for stage in sorted(stages):
+                if f"FYND_BROWSER_FAILED:{stage}" in stderr.splitlines():
+                    raise VerificationError(f"Browser lifecycle failed at {stage}")
         raise VerificationError(
             f"Child command failed (exit {process.returncode}); output suppressed"
         )
@@ -645,7 +674,12 @@ def assert_owned(resource, *, resource_id, project, nonce, network=False):
 
 
 class VerificationRun:
-    def __init__(self, revision, *, seconds=900, env=None, command=run_command):
+    def __init__(
+        self, revision, *, seconds=900, env=None, command=run_command, suite="persistence"
+    ):
+        if suite not in SUITES:
+            raise VerificationError("Unknown verification suite")
+        self.suite = suite
         if seconds < 90 or seconds > 3600:
             raise VerificationError("Overall deadline must be between 90 and 3600 seconds")
         self.env = controlled_environment(os.environ if env is None else env)
@@ -902,15 +936,31 @@ class VerificationRun:
 
     def tests(self):
         self.verify_runtime()
+        if self.suite == "browser":
+            output = self.call(
+                [sys.executable, "-B", "-m", "tests.run_lifecycle_e2e", "--contained-worker"],
+                cwd=API,
+                limit=900,
+            )
+            if "FYND_BROWSER_LIFECYCLE_PASSED" not in output.splitlines():
+                raise VerificationError("Browser lifecycle success was not confirmed")
+            print("Browser lifecycle spec: passed (mock mailbox; no real email)")
+            return
+        for module in SUITES[self.suite]:
+            self.test_module(module)
+
+    def test_module(self, module):
+        if module not in QA_MODULES:
+            raise VerificationError("Unexpected test module")
         output = self.call(
-            [sys.executable, "-B", "-m", "pytest", "-q", "-ra", "-p", "no:cacheprovider", MODULE],
+            [sys.executable, "-B", "-m", "pytest", "-v", "-ra", "-p", "no:cacheprovider", module],
             cwd=API,
             limit=600,
         )
         passed = re.search(r"\b([1-9][0-9]*) passed\b", output)
         if not passed or re.search(r"\b[1-9][0-9]* (?:skipped|xfailed|xpassed)\b", output):
             raise VerificationError("Persistence suite did not complete without skips")
-        print(f"Persistence tests: {passed.group(1)} passed")
+        print(f"{module}: {passed.group(1)} passed", flush=True)
 
     def cleanup(self):
         if not self.creation_attempted:
@@ -1026,9 +1076,10 @@ def main():
     parser.add_argument("--execute", action="store_true", required=True)
     parser.add_argument("--revision", required=True)
     parser.add_argument("--timeout-seconds", type=int, default=900)
+    parser.add_argument("--suite", choices=tuple(SUITES), default="persistence")
     args = parser.parse_args()
     try:
-        VerificationRun(args.revision, seconds=args.timeout_seconds).execute()
+        VerificationRun(args.revision, seconds=args.timeout_seconds, suite=args.suite).execute()
     except Exception as exc:
         print(
             str(exc) if isinstance(exc, VerificationError) else "Verification refused",

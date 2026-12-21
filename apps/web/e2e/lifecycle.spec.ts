@@ -71,6 +71,7 @@ test.describe.serial("Integrated lifecycle on disposable PostgreSQL", () => {
     await login(owner, "owner@example.test", "/submissions/changes");
     await submit("correct", "E2E correction request", "E2E Corrected challenge");
     await owner.reload();
+    expect((await owner.request.get(`${api}/api/v1/auth/me`)).status()).toBe(200);
     await expect(owner.locator("section").filter({ hasText: "E2E correction request" })).toContainText("pending");
     expect((await owner.request.get(`${api}/competitions/${cid}`)).status()).toBe(200);
     expect((await (await owner.request.get(`${api}/competitions/${cid}`)).json()).title).toBe("E2E Original challenge");
@@ -184,5 +185,21 @@ test.describe.serial("Integrated lifecycle on disposable PostgreSQL", () => {
     await expect(admin.getByRole("region", { name: "Before and after comparison" }).first()).toBeVisible();
     expect(await admin.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
     await admin.screenshot({ path: "test-results/lifecycle-mobile.png", fullPage: true });
+  });
+
+  test("logout revokes the original server session and stays signed out after refresh", async () => {
+    await admin.goto("/admin/changes");
+    const original = await contexts[1].cookies(api);
+    await admin.getByLabel("Account menu").click();
+    const logout = admin.waitForResponse(r => r.url().endsWith("/api/v1/auth/logout"));
+    await admin.getByRole("button", { name: "Log out", exact: true }).click();
+    expect((await logout).status()).toBe(200);
+    expect((await admin.request.get(`${api}/api/v1/auth/me`)).status()).toBe(401);
+    // Restore only in-memory cookies to prove server-side revocation, not just deletion.
+    await contexts[1].addCookies(original);
+    expect((await admin.request.get(`${api}/api/v1/auth/me`)).status()).toBe(401);
+    await contexts[1].clearCookies();
+    await admin.reload();
+    await expect(admin.locator("main").getByRole("alert")).toContainText("sign in");
   });
 });
