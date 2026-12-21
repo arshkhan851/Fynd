@@ -20,7 +20,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from app.postgres_test_safety import reject_ambient_pg
 
@@ -51,7 +51,7 @@ class VerificationError(RuntimeError):
 
 
 class RuntimeBoundaryError(VerificationError):
-    def __init__(self, category):
+    def __init__(self, category, detail=None):
         allowed = {
             "container inspection",
             "container ownership",
@@ -61,7 +61,14 @@ class RuntimeBoundaryError(VerificationError):
             "Windows Job Object setup",
             "verifier launch or communication",
         }
-        super().__init__(category if category in allowed else "unclassified runtime boundary")
+        label = category if category in allowed else "unclassified runtime boundary"
+        if category == "verifier process setup" and detail in {
+            "powershell_systemroot_missing",
+            "powershell_systemroot_invalid",
+            "powershell_path_construction_failed",
+        }:
+            label += "; " + detail
+        super().__init__(label)
 
 
 @contextmanager
@@ -145,6 +152,8 @@ RUNTIME_ASSERTION_NAMES = frozenset(
         "Healthcheck",
         "Restart policy",
         "Extra containers in project",
+        "PostgreSQL effective PGDATA",
+        "PostgreSQL process command",
     }
     | set(RUNTIME_FIXED_FAILURES.values())
 )
@@ -590,7 +599,7 @@ def _run_contained_command(args, *, env, cwd, timeout):
 
 def controlled_environment(original):
     reject_ambient_pg(original)
-    if original.get("DOCKER_HOST"):
+    if any(key.upper() == "DOCKER_HOST" and value for key, value in original.items()):
         raise VerificationError("DOCKER_HOST override is forbidden")
     names = {
         "SYSTEMROOT",
@@ -607,7 +616,14 @@ def controlled_environment(original):
         "COMSPEC",
         "DOCKER_CONTEXT",
     }
-    env = {key: value for key, value in original.items() if key.upper() in names}
+    env = {}
+    for key, value in original.items():
+        canonical = key.upper()
+        if canonical not in names:
+            continue
+        if canonical in env and env[canonical] != value:
+            raise VerificationError("Conflicting environment key variants")
+        env[canonical] = value
     env.update(
         PYTHON_DOTENV_DISABLED="1",
         PYTHONDONTWRITEBYTECODE="1",
@@ -820,13 +836,31 @@ class VerificationRun:
         self.env["FYND_TEST_PG_SERVER_ADDR"] = address
         self.env["DOCKER_CONTEXT"] = self.context
         with runtime_boundary("verifier process setup"):
-            powershell = str(
-                Path(self.env["SystemRoot"])
-                / "System32"
-                / "WindowsPowerShell"
-                / "v1.0"
-                / "powershell.exe"
-            )
+            if "SYSTEMROOT" not in self.env:
+                raise RuntimeBoundaryError(
+                    "verifier process setup", "powershell_systemroot_missing"
+                )
+            root = self.env["SYSTEMROOT"]
+            if (
+                not isinstance(root, str)
+                or not root.strip()
+                or root != root.strip()
+                or any(ord(char) < 32 or char in '<>"|?*' for char in root)
+                or not re.match(r"^[A-Za-z]:[\\/]", root)
+                or ":" in root[2:]
+                or ".." in PureWindowsPath(root).parts
+            ):
+                raise RuntimeBoundaryError(
+                    "verifier process setup", "powershell_systemroot_invalid"
+                )
+            try:
+                powershell = str(
+                    Path(root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+                )
+            except Exception:
+                raise RuntimeBoundaryError(
+                    "verifier process setup", "powershell_path_construction_failed"
+                ) from None
         self.call(
             [
                 powershell,

@@ -137,6 +137,85 @@ def test_environment_is_explicit_and_secrets_not_inherited():
         runner.controlled_environment({"DOCKER_HOST": "unexpected"})
 
 
+@pytest.mark.parametrize("key", ["SYSTEMROOT", "SystemRoot", "systemroot"])
+def test_systemroot_normalization_reaches_verifier(monkeypatch, key):
+    run = systemroot_run(monkeypatch, {key: r"C:\Windows"})
+    run.env.update(DATABASE_URL="synthetic", FYND_TEST_PG_HOST_PORT="12345")
+    run.verify_runtime()
+    assert run.env["SYSTEMROOT"] == r"C:\Windows"
+    assert "SystemRoot" not in run.env
+    run.call.assert_called_once()
+    assert run.call.call_args.args[0][0] == str(
+        Path(r"C:\Windows") / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    )
+
+
+def systemroot_run(monkeypatch, env):
+    run = runner.VerificationRun("exact", env=env)
+    run.container_id, run.network_id = "a" * 64, "b" * 64
+    obj = resource(run, run.container_id)
+    obj["NetworkSettings"] = {
+        "Networks": {"test": {"NetworkID": run.network_id, "IPAddress": "192.0.2.1"}}
+    }
+    monkeypatch.setattr(run, "inspect", Mock(return_value=obj))
+    monkeypatch.setattr(run, "call", Mock())
+    return run
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        "  ",
+        None,
+        123,
+        [],
+        "relative",
+        r"C:Windows",
+        r"\Windows",
+        r"\\server\Windows",
+        "C:\\bad\x00path",
+        r"C:\bad?path",
+        r"C:\Windows\..\other",
+    ],
+)
+def test_invalid_systemroot_blocks_launch(monkeypatch, value):
+    run = systemroot_run(monkeypatch, {"SYSTEMROOT": value})
+    with pytest.raises(runner.RuntimeBoundaryError) as error:
+        run.verify_runtime()
+    assert str(error.value) == "verifier process setup; powershell_systemroot_invalid"
+    run.call.assert_not_called()
+
+
+def test_missing_systemroot_blocks_launch(monkeypatch):
+    run = systemroot_run(monkeypatch, {})
+    with pytest.raises(runner.RuntimeBoundaryError) as error:
+        run.verify_runtime()
+    assert str(error.value) == "verifier process setup; powershell_systemroot_missing"
+    run.call.assert_not_called()
+
+
+def test_path_construction_failure_is_sanitized(monkeypatch):
+    run = systemroot_run(monkeypatch, {"SYSTEMROOT": r"C:\Windows"})
+    monkeypatch.setattr(runner, "Path", Mock(side_effect=ValueError("private path secret")))
+    with pytest.raises(runner.RuntimeBoundaryError) as error:
+        run.verify_runtime()
+    assert str(error.value) == "verifier process setup; powershell_path_construction_failed"
+    run.call.assert_not_called()
+
+
+def test_environment_case_conflicts_fail_closed():
+    with pytest.raises(runner.VerificationError, match="^Conflicting environment key variants$"):
+        runner.controlled_environment({"SYSTEMROOT": "private1", "SystemRoot": "private2"})
+    assert runner.controlled_environment({"PATH": "same", "Path": "same"})["PATH"] == "same"
+
+
+@pytest.mark.parametrize("key", ["PGHOST", "pghost", "PgPort", "DOCKER_HOST", "Docker_Host"])
+def test_case_normalization_preserves_override_rejection(key):
+    with pytest.raises(RuntimeError):
+        runner.controlled_environment({key: "private"})
+
+
 @pytest.mark.parametrize(
     "stage", ["prepare", "create", "start", "verify_runtime", "migrate", "tests"]
 )
@@ -1519,6 +1598,91 @@ def test_pipe_close_failure_attempts_all_handles_and_is_sanitized():
     for pipe in (process.stdin, process.stdout, process.stderr):
         pipe.close.assert_called_once()
     assert "private" not in str(error.value)
+
+
+def test_runtime_assertion_failures_distinguish_pg_storage_categories():
+    output = "\n".join(
+        [
+            "[FAIL] PostgreSQL startup configuration: container PGDATA mismatch; password=secret",
+            "[FAIL] PostgreSQL process command: mismatch; postgresql://u:p@127.0.0.1/db",
+            "[FAIL] PostgreSQL effective PGDATA: SQL data_directory mismatch",
+            "[FAIL] PostgreSQL storage identity: data_directory mismatch",
+            (
+                "Actual PostgreSQL identity, data_directory or configuration paths "
+                "differ from disposable target."
+            ),
+        ]
+    )
+    assertions = runner._runtime_assertion_failures(output)
+    assert assertions == (
+        "PostgreSQL startup configuration",
+        "PostgreSQL process command",
+        "PostgreSQL effective PGDATA",
+        "PostgreSQL storage identity",
+    )
+    err = runner.RuntimeVerificationError(1, assertions)
+    message = str(err)
+    assert "password" not in message
+    assert "secret" not in message
+    assert "postgresql://" not in message
+
+
+def test_verify_runtime_sanitizes_pgdata_and_sql_identity_failures(monkeypatch):
+    class FailedVerifierProcess:
+        returncode = 1
+        pid = 2345
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def wait(self, timeout):
+            return self.returncode
+
+        def poll(self):
+            return self.returncode
+
+        def communicate(self, *, input, timeout):
+            assert input == "G"
+            return (
+                "[FAIL] PostgreSQL effective PGDATA: SQL data_directory mismatch; "
+                "password=supersecret\n"
+                "[FAIL] PostgreSQL storage identity: data_directory mismatch\n",
+                "Actual PostgreSQL identity, data_directory or configuration paths "
+                "differ from disposable target.\n"
+                "DATABASE_URL=postgresql+psycopg://u:supersecret@127.0.0.1:5432/fynd_test\n",
+            )
+
+    class NoopJob:
+        def assign(self, _pid):
+            pass
+
+        def terminate_and_wait(self, _timeout):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(runner, "ContainedPopen", FailedVerifierProcess)
+    if os.name == "nt":
+        from app.discovery import windows_job
+
+        monkeypatch.setattr(windows_job, "WindowsJob", NoopJob)
+
+    run = systemroot_run(monkeypatch, {"SystemRoot": r"C:\Windows"})
+    run.env.update(DATABASE_URL="synthetic", FYND_TEST_PG_HOST_PORT="12345")
+    monkeypatch.setattr(
+        run,
+        "call",
+        lambda args, **_kwargs: runner.run_command(args, env=run.env, cwd=runner.ROOT, timeout=10),
+    )
+    with pytest.raises(runner.RuntimeVerificationError) as error:
+        run.verify_runtime()
+    assert error.value.assertions == (
+        "PostgreSQL effective PGDATA",
+        "PostgreSQL storage identity",
+    )
+    assert "supersecret" not in str(error.value)
+    assert "postgresql+psycopg://" not in str(error.value)
 
 
 @pytest.mark.parametrize("output_kind", ["failed", "truncated"])
