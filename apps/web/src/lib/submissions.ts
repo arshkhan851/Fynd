@@ -97,6 +97,7 @@ export class AdminApiError extends Error {
 }
 
 const verificationRequests = new Map<string, Promise<void>>();
+const currentUserRequests = new Map<string, Promise<AuthenticatedUser | null>>();
 
 export function signInReturnPath(path: string | null | undefined): string {
   // Browsers normalize backslashes and strip tabs/newlines when parsing URLs.
@@ -112,20 +113,35 @@ async function apiFetch(baseUrl: string, path: string, init?: RequestInit): Prom
   });
 }
 
-export async function getCurrentUser(baseUrl: string): Promise<AuthenticatedUser | null> {
-  try {
-    const response = await apiFetch(baseUrl, "/api/v1/auth/me");
-    if (response.status === 401) return null;
-    if (!response.ok) throw new Error(`API returned HTTP ${response.status}`);
-    return (await response.json()) as AuthenticatedUser;
-  } catch (error) {
-    if (error instanceof Error) throw error;
-    throw new Error("Could not reach the API");
-  }
+export function getCurrentUser(baseUrl: string): Promise<AuthenticatedUser | null> {
+  // Never share user requests between server renders. Only a browser session
+  // may coalesce concurrent checks; settled responses are never cached.
+  const existing = typeof window !== "undefined" ? currentUserRequests.get(baseUrl) : undefined;
+  if (existing) return existing;
+  const request = (async () => {
+    try {
+      const response = await apiFetch(baseUrl, "/api/v1/auth/me");
+      if (response.status === 401) return null;
+      if (!response.ok) throw new Error(`API returned HTTP ${response.status}`);
+      return (await response.json()) as AuthenticatedUser;
+    } catch (error) {
+      if (error instanceof Error) throw error;
+      throw new Error("Could not reach the API");
+    }
+  })();
+  if (typeof window === "undefined") return request;
+  currentUserRequests.set(baseUrl, request);
+  void request.then(
+    () => { if (currentUserRequests.get(baseUrl) === request) currentUserRequests.delete(baseUrl); },
+    () => { if (currentUserRequests.get(baseUrl) === request) currentUserRequests.delete(baseUrl); },
+  );
+  return request;
 }
 
 export async function logoutCurrentUser(baseUrl: string): Promise<void> {
+  currentUserRequests.delete(baseUrl);
   const response = await apiFetch(baseUrl, "/api/v1/auth/logout", { method: "POST" });
+  currentUserRequests.delete(baseUrl);
   if (!response.ok) throw new Error("Could not log out. Please try again.");
 }
 
@@ -139,11 +155,13 @@ export async function requestMagicLink(baseUrl: string, email: string): Promise<
 }
 
 export async function verifyMagicLink(baseUrl: string, token: string): Promise<void> {
+  currentUserRequests.delete(baseUrl);
   const response = await apiFetch(baseUrl, "/api/v1/auth/verify", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ token }),
   });
+  currentUserRequests.delete(baseUrl);
   if (!response.ok) throw new Error("This sign-in link is invalid or has expired. Request a new one.");
 }
 

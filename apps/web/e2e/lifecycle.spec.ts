@@ -19,6 +19,144 @@ async function login(page: Page, email: string, destination: string) {
   expect((await page.request.get(`${api}/api/v1/auth/me`)).status()).toBe(200);
 }
 
+// Bound negative request assertions after React effects and the global RSC refresh.
+async function settle(page: Page) {
+  await page.waitForLoadState("networkidle");
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+}
+
+async function savedSessionLifecycle(page: Page) {
+  const endpoint = `${api}/api/v1/saved-opportunities`;
+  const isList = (url: string) => new URL(url).pathname === "/api/v1/saved-opportunities";
+  let gets = 0;
+  const count = (request: import("@playwright/test").Request) => {
+    if (request.method() === "GET" && isList(request.url())) gets++;
+  };
+  page.on("request", count);
+  const signedOut = page.getByRole("heading", { name: "Sign in to view your saved opportunities" });
+  const saved = page.getByRole("link", { name: "E2E Corrected challenge", exact: true });
+  async function logout() {
+    await page.getByLabel("Account menu").click();
+    const response = page.waitForResponse(r => r.url().endsWith("/api/v1/auth/logout"));
+    await page.getByRole("button", { name: "Log out", exact: true }).click();
+    expect((await response).status()).toBe(200);
+    await expect(signedOut).toBeVisible();
+  }
+  await test.step("authenticated focus refreshes the mounted saved list", async () => {
+    await settle(page);
+    const before = gets;
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await expect.poll(() => gets).toBe(before + 1);
+    await expect(saved).toBeVisible();
+    await settle(page);
+    expect(gets).toBe(before + 1);
+  });
+  await test.step("pagination and logout from a later page", async () => {
+    const response = await page.request.get(endpoint);
+    expect(response.status()).toBe(200);
+    const template = (await response.json()).items[0];
+    expect(template).toBeTruthy();
+    await page.route(`${endpoint}?*`, async route => {
+      const offset = Number(new URL(route.request().url()).searchParams.get("offset"));
+      const items = Array.from({ length: offset === 0 ? 20 : 1 }, (_, i) => ({
+        ...template, competition_id: 10000 + offset + i, title: `Pagination fixture ${offset + i + 1}`,
+      }));
+      await route.fulfill({ json: { items, total: 21, limit: 20, offset } });
+    });
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await expect(page.getByRole("link", { name: "Pagination fixture 1", exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Next", exact: true }).click();
+    await expect(page.getByRole("link", { name: "Pagination fixture 21", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Next", exact: true })).toBeDisabled();
+    await page.getByRole("button", { name: "Previous", exact: true }).click();
+    await expect(page.getByRole("link", { name: "Pagination fixture 1", exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Next", exact: true }).click();
+    await expect(page.getByRole("link", { name: "Pagination fixture 21", exact: true })).toBeVisible();
+    const before = gets;
+    await logout();
+    await settle(page);
+    expect(gets).toBe(before);
+    await page.unroute(`${endpoint}?*`);
+  });
+  await test.step("signed-out focus skips GET; genuine login plus login notification refreshes mounted list", async () => {
+    const before = gets;
+    await page.evaluate(() => { window.dispatchEvent(new Event("focus")); document.dispatchEvent(new Event("visibilitychange")); });
+    await settle(page);
+    expect(gets).toBe(before);
+    // Establish a real cookie through the mailbox in a second tab, then exercise
+    // the same-window notification contract explicitly (not cross-tab sync).
+    const authPage = await page.context().newPage();
+    try { await login(authPage, "owner@example.test", "/saved-opportunities"); }
+    finally { await authPage.close(); }
+    await page.evaluate(() => window.dispatchEvent(new Event("fynd:auth-login")));
+    await expect(saved).toBeVisible();
+    expect(gets).toBeGreaterThan(before);
+    await page.reload();
+    await expect(saved).toBeVisible();
+  });
+  await test.step("held successful response cannot restore saved data after real logout", async () => {
+    await settle(page);
+    let release!: () => void;
+    let captured!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const ready = new Promise<void>(resolve => { captured = resolve; });
+    await page.route(`${endpoint}?*`, async route => {
+      const response = await route.fetch();
+      expect(response.status()).toBe(200);
+      captured();
+      await held;
+      await route.fulfill({ response });
+    }, { times: 1 });
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await ready;
+    try { await logout(); } finally { release(); }
+    await settle(page);
+    await expect(signedOut).toBeVisible();
+    await expect(saved).toHaveCount(0);
+    const before = gets;
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await settle(page);
+    expect(gets).toBe(before);
+  });
+  await test.step("real logout/login restores saved data; unmount ignores held data and removes focus listener", async () => {
+    await login(page, "owner@example.test", "/saved-opportunities");
+    await expect(saved).toBeVisible();
+    await settle(page);
+    let release!: () => void;
+    let captured!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const ready = new Promise<void>(resolve => { captured = resolve; });
+    await page.route(`${endpoint}?*`, async route => {
+      const response = await route.fetch();
+      captured();
+      await held;
+      await route.fulfill({ response });
+    }, { times: 1 });
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await ready;
+    try {
+      await saved.click();
+      await expect(page).toHaveURL(new RegExp(`/competitions/${cid}$`));
+      await expect(page.getByRole("heading", { name: "E2E Corrected challenge", exact: true })).toBeVisible();
+    } finally { release(); }
+    await settle(page);
+    const before = gets;
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await settle(page);
+    expect(gets).toBe(before);
+    await expect(page.getByRole("heading", { name: "Saved Opportunities", exact: true })).toHaveCount(0);
+    await page.getByRole("navigation", { name: "Main navigation" }).getByRole("link", { name: "Saved Opportunities", exact: true }).click();
+    await expect(saved).toBeVisible();
+    await settle(page);
+    const mounted = gets;
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await expect.poll(() => gets).toBe(mounted + 1);
+    await settle(page);
+    expect(gets).toBe(mounted + 1);
+  });
+  page.off("request", count);
+}
+
 async function submit(action: string, reason: string, title?: string) {
   await owner.goto("/submissions/changes");
   await owner.getByRole("combobox", { name: "Competition", exact: true }).selectOption(String(cid));
@@ -132,6 +270,7 @@ test.describe.serial("Integrated lifecycle on disposable PostgreSQL", () => {
     await owner.goto("/saved-opportunities");
     await expect(owner.getByRole("link", { name: "E2E Corrected challenge" })).toBeVisible();
     expect((await (await admin.request.get(`${api}/api/v1/saved-opportunities`)).json()).items).toEqual([]);
+    await savedSessionLifecycle(owner);
     await submit("cancel", "E2E cancellation");
     await decide("E2E cancellation", "approve", "Cancellation verified");
     await owner.goto(`/competitions/${cid}`);

@@ -9,7 +9,7 @@ import {
   SavedOpportunitiesApiError,
   type SavedOpportunityPage,
 } from "../lib/saved-opportunities";
-import { AUTH_LOGOUT_EVENT, SAVED_OPPORTUNITY_CHANGED_EVENT } from "../lib/submissions";
+import { AUTH_LOGIN_EVENT, AUTH_LOGOUT_EVENT, SAVED_OPPORTUNITY_CHANGED_EVENT } from "../lib/submissions";
 import { availabilityLabel } from "../lib/competition-trust";
 
 const PAGE_SIZE = 20;
@@ -200,44 +200,72 @@ export function SavedOpportunitiesList({ apiBaseUrl }: { apiBaseUrl: string }) {
   const [actionError, setActionError] = useState<string | null>(null);
   const removeInFlight = useRef(false);
   const requestGeneration = useRef(0);
+  const sessionGeneration = useRef(0);
   const offsetRef = useRef(offset);
   const stateRef = useRef(state);
+  const authKnownSignedOut = useRef(false);
+  const authBaseUrl = useRef(apiBaseUrl);
 
   const updateState = useCallback((nextState: SavedOpportunitiesListState) => {
     stateRef.current = nextState;
     setState(nextState);
   }, []);
 
+  useEffect(() => () => { sessionGeneration.current += 1; }, []);
+
   useEffect(() => {
+    if (authBaseUrl.current !== apiBaseUrl) {
+      sessionGeneration.current += 1;
+      authBaseUrl.current = apiBaseUrl;
+      authKnownSignedOut.current = false;
+    }
+    if (authKnownSignedOut.current) return;
     let active = true;
     const generation = ++requestGeneration.current;
     getSavedOpportunities(apiBaseUrl, PAGE_SIZE, offset)
       .then((page) => {
-        if (active && generation === requestGeneration.current) updateState({ type: page.items.length === 0 ? "empty" : "results", page });
+        if (active && generation === requestGeneration.current) {
+          authKnownSignedOut.current = false;
+          updateState({ type: page.items.length === 0 ? "empty" : "results", page });
+        }
       })
       .catch((error: unknown) => {
         if (!active || generation !== requestGeneration.current) return;
         if (error instanceof SavedOpportunitiesApiError && error.status === 401) {
+          authKnownSignedOut.current = true;
           updateState({ type: "signed-out" });
         } else {
+          authKnownSignedOut.current = false;
           updateState({
             type: "error",
             message: error instanceof Error ? error.message : "Could not load saved opportunities.",
           });
         }
       });
-    return () => { active = false; };
+    return () => { active = false; requestGeneration.current += 1; };
   }, [apiBaseUrl, offset, refresh, updateState]);
 
   useEffect(() => {
-    const refresh = () => { setRefresh(value => value + 1); };
+    const refresh = () => { if (!authKnownSignedOut.current) setRefresh(value => value + 1); };
+    const login = () => {
+      requestGeneration.current += 1;
+      sessionGeneration.current += 1;
+      authKnownSignedOut.current = false;
+      setRefresh(value => value + 1);
+    };
     window.addEventListener("focus", refresh);
-    return () => window.removeEventListener("focus", refresh);
+    window.addEventListener(AUTH_LOGIN_EVENT, login);
+    return () => {
+      window.removeEventListener("focus", refresh);
+      window.removeEventListener(AUTH_LOGIN_EVENT, login);
+    };
   }, []);
 
   useEffect(() => {
     const handleLogout = () => {
       requestGeneration.current += 1;
+      sessionGeneration.current += 1;
+      authKnownSignedOut.current = true;
       offsetRef.current = 0;
       setOffset(0);
       updateState({ type: "signed-out" });
@@ -263,11 +291,13 @@ export function SavedOpportunitiesList({ apiBaseUrl }: { apiBaseUrl: string }) {
     const initialState = stateRef.current;
     if (initialState.type !== "results") return;
     const requestedOffset = initialState.page.offset;
+    const generation = sessionGeneration.current;
     removeInFlight.current = true;
     setRemovingId(competitionId);
     setActionError(null);
     try {
       await requestSavedOpportunityRemoval(apiBaseUrl, competitionId);
+      if (generation !== sessionGeneration.current) return;
       window.dispatchEvent(new CustomEvent(SAVED_OPPORTUNITY_CHANGED_EVENT, {
         detail: { competitionId, saved: false },
       }));
@@ -285,7 +315,8 @@ export function SavedOpportunitiesList({ apiBaseUrl }: { apiBaseUrl: string }) {
         setOffset(completion.nextOffset);
       }
     } catch (error: unknown) {
-      if (offsetRef.current !== requestedOffset) return;
+      if (generation !== sessionGeneration.current || offsetRef.current !== requestedOffset) return;
+      if (error instanceof SavedOpportunitiesApiError && error.status === 401) authKnownSignedOut.current = true;
       const failure = resolveRemovalFailure(stateRef.current, error);
       updateState(failure.state);
       setActionError(failure.actionError);

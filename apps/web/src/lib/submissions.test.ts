@@ -11,9 +11,79 @@ it("keeps sign-in redirects local even after browser URL normalization", () => {
 });
 import { CURRENT_CONSENT_DECLARATION_TEXT, CURRENT_CONSENT_DECLARATION_VERSION } from "./submission-consent";
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe("submission API client", () => {
+  it("shares simultaneous current-user requests but performs a fresh later check", async () => {
+    vi.stubGlobal("window", {});
+    let finish!: (response: Response) => void;
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
+    const first = getCurrentUser("http://api.test");
+    const second = getCurrentUser("http://api.test");
+    expect(fetch).toHaveBeenCalledTimes(1);
+    finish(Response.json({ id: "u1", email: "student@example.org", is_admin: false }));
+    await expect(Promise.all([first, second])).resolves.toHaveLength(2);
+    fetch.mockResolvedValueOnce(Response.json({ id: "u1", email: "student@example.org", is_admin: false }));
+    await getCurrentUser("http://api.test");
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("isolates API origins and clears rejected requests for explicit retry", async () => {
+    vi.stubGlobal("window", {});
+    const fetch = vi.spyOn(globalThis, "fetch")
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockImplementation(async () => Response.json({ id: "u2", email: "other@example.org", is_admin: false }));
+    await expect(getCurrentUser("http://one.test")).rejects.toThrow("offline");
+    await expect(getCurrentUser("http://one.test")).resolves.toMatchObject({ id: "u2" });
+    await expect(getCurrentUser("http://two.test")).resolves.toMatchObject({ id: "u2" });
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(fetch.mock.calls.map(([url]) => String(url))).toEqual([
+      "http://one.test/api/v1/auth/me", "http://one.test/api/v1/auth/me", "http://two.test/api/v1/auth/me",
+    ]);
+  });
+  it("does not share current-user requests during server rendering", async () => {
+    vi.stubGlobal("window", undefined);
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(null, { status: 401 }));
+    await Promise.all([getCurrentUser("http://server.test"), getCurrentUser("http://server.test")]);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps concurrent browser API origins isolated and clears signed-out results", async () => {
+    vi.stubGlobal("window", {});
+    const pending: ((value: Response) => void)[] = [];
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise(resolve => pending.push(resolve)));
+    const one = getCurrentUser("http://a.test");
+    const two = getCurrentUser("http://b.test");
+    expect(fetch).toHaveBeenCalledTimes(2);
+    pending[0](new Response(null, { status: 401 }));
+    pending[1](Response.json({ id: "b", email: "b@example.test", is_admin: false }));
+    expect(await one).toBeNull();
+    expect(await two).toMatchObject({ id: "b" });
+    const retry = getCurrentUser("http://a.test");
+    expect(fetch).toHaveBeenCalledTimes(3);
+    pending[2](new Response(null, { status: 401 }));
+    expect(await retry).toBeNull();
+  });
+
+  it.each(["logout", "login"])("does not reuse a pending pre-%s check or let its cleanup erase a newer request", async (transition) => {
+    vi.stubGlobal("window", {});
+    const pending: ((value: Response) => void)[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      if (String(url).endsWith("/me")) return new Promise(resolve => pending.push(resolve));
+      return Response.json({ message: "ok" });
+    });
+    const old = getCurrentUser("http://transition.test");
+    if (transition === "logout") await logoutCurrentUser("http://transition.test");
+    else await verifyMagicLink("http://transition.test", "test-token");
+    const fresh = getCurrentUser("http://transition.test");
+    expect(pending).toHaveLength(2);
+    pending[0](new Response(null, { status: 401 }));
+    await old;
+    expect(getCurrentUser("http://transition.test")).toBe(fresh);
+    pending[1](Response.json({ id: "new-user" }));
+    expect(await fresh).toMatchObject({ id: "new-user" });
+  });
+
   it("checks the authenticated user with cookie credentials", async () => {
     const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ id: "u1", email: "student@example.org", is_admin: false }));
     expect(await getCurrentUser("http://api.test")).toMatchObject({ id: "u1" });
