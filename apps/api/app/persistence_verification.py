@@ -35,12 +35,18 @@ QA_MODULES = (
     MODULE,
     "tests/test_discovery_persistence_authorization.py",
 )
-SUITES = {"persistence": (MODULE,), "phase3f": QA_MODULES, "browser": ()}
+PIPELINE_MODULE = "tests/test_pipeline_postgres.py"
+SUITES = {
+    "persistence": (MODULE,),
+    "phase3f": QA_MODULES,
+    "browser": (),
+    "pipeline": (PIPELINE_MODULE,),
+}
 
 
 def report_test_results(module, output):
     """Emit fixed outcomes only, never assertion bodies or parameter values."""
-    if module not in QA_MODULES:
+    if module not in (*QA_MODULES, PIPELINE_MODULE):
         return
     for line in output.splitlines():
         match = re.fullmatch(
@@ -950,7 +956,7 @@ class VerificationRun:
             self.test_module(module)
 
     def test_module(self, module):
-        if module not in QA_MODULES:
+        if module not in (*QA_MODULES, PIPELINE_MODULE):
             raise VerificationError("Unexpected test module")
         output = self.call(
             [sys.executable, "-B", "-m", "pytest", "-v", "-ra", "-p", "no:cacheprovider", module],
