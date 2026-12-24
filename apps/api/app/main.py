@@ -22,6 +22,7 @@ from app.models import (
     CompetitionOrganizer,
     CompetitionSource,
 )
+from app.pipeline.router import router as pipeline_router
 from app.review.router import duplicate_router as admin_duplicate_review_router
 from app.review.router import router as admin_evidence_review_router
 from app.saved_opportunities.router import router as saved_opportunities_router
@@ -29,6 +30,7 @@ from app.submissions.admin_router import router as admin_submissions_router
 from app.submissions.router import router as submissions_router
 
 app = FastAPI(title=os.getenv("APP_NAME", "api"))
+app.include_router(pipeline_router, prefix="/api/v1")
 app.include_router(auth_router, prefix="/api/v1")
 app.include_router(changes_router, prefix="/api/v1")
 app.include_router(submissions_router, prefix="/api/v1")
@@ -47,7 +49,7 @@ _origins = [
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_origins,
-    allow_methods=["GET", "POST", "PUT", "DELETE"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
     allow_headers=["Content-Type"],
     allow_credentials=True,
 )

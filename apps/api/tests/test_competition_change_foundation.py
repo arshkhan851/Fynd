@@ -407,7 +407,8 @@ def test_complete_migration_graph_has_one_expected_linear_head():
     from alembic.script import ScriptDirectory
 
     script = ScriptDirectory(dir=str(directory.parent))
-    assert script.get_heads() == ["a619d34e7b20"]
+    assert script.get_heads() == ["b730e45f8c31"]
+    assert script.get_revision("b730e45f8c31").down_revision == "a619d34e7b20"
     assert script.get_revision("a619d34e7b20").down_revision == "f5a83b0d721c"
     assert script.get_revision("f5a83b0d721c").down_revision == "e4f72a9c610b"
     assert script.get_revision("e4f72a9c610b").down_revision == "d3a91b6f47c2"

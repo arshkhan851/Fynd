@@ -1111,3 +1111,47 @@ class CompetitionChangeEvent(Base):
     )
     request: Mapped[CompetitionChangeRequest] = relationship(back_populates="events")
     actor: Mapped[User] = relationship()
+
+
+class ParticipationRecord(Base):
+    __tablename__ = "participation_records"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('considering','preparing','registered',"
+            "'participating','completed','not_pursuing')",
+            name="ck_participation_status",
+        ),
+        CheckConstraint("revision >= 0", name="ck_participation_revision"),
+        CheckConstraint("note IS NULL OR length(note) <= 4000", name="ck_participation_note"),
+        Index(
+            "uq_participation_active",
+            "user_id",
+            "competition_id",
+            unique=True,
+            postgresql_where=text("archived_at IS NULL AND competition_id IS NOT NULL"),
+        ),
+        Index("ix_participation_owner_updated", "user_id", "updated_at", "id"),
+    )
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    competition_id: Mapped[int | None] = mapped_column(
+        ForeignKey("competitions.id", ondelete="SET NULL")
+    )
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    revision: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    note: Mapped[str | None] = mapped_column(Text)
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ParticipationEvent(Base):
+    __tablename__ = "participation_events"
+    __table_args__ = (Index("ix_participation_event_record", "record_id", "created_at", "id"),)
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    record_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("participation_records.id", ondelete="CASCADE")
+    )
+    revision: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    changes: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
