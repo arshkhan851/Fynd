@@ -49,7 +49,9 @@ def create_app():
         owner = User(email="owner@example.test", is_active=True)
         admin = User(email="admin@example.test", is_active=True, is_admin=True)
         outsider = User(email="outsider@example.test", is_active=True)
-        db.add_all([owner, admin, outsider])
+        pipeline_owner = User(email="pipeline-owner@example.test", is_active=True)
+        pipeline_outsider = User(email="pipeline-outsider@example.test", is_active=True)
+        db.add_all([owner, admin, outsider, pipeline_owner, pipeline_outsider])
         db.flush()
         category = Category(name="E2E Engineering", slug="e2e-engineering")
         competition = Competition(
@@ -130,7 +132,7 @@ def create_app():
         )
         now = datetime.now(UTC)
         with Session(engine) as db, db.begin():
-            owner_id = db.scalar(select(User.id).where(User.email == "owner@example.test"))
+            owner_id = db.scalar(select(User.id).where(User.email == "pipeline-owner@example.test"))
             public_competitions = [
                 Competition(
                     title=f"Pipeline Browser Competition {index:02}",

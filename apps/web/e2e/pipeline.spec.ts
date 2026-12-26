@@ -3,6 +3,9 @@ import { test, expect, type Page } from "@playwright/test";
 const api = process.env.FYND_E2E_API_URL!;
 const headers = { "x-e2e-key": process.env.FYND_E2E_KEY! };
 
+const PIPELINE_OWNER_EMAIL = "pipeline-owner@example.test";
+const PIPELINE_OUTSIDER_EMAIL = "pipeline-outsider@example.test";
+
 async function login(page: Page, email: string) {
   await page.goto("/login?next=%2Fpipeline");
   await page.getByLabel("Email address").fill(email);
@@ -33,7 +36,7 @@ test.describe.serial("Pipeline browser acceptance on disposable PostgreSQL", () 
   test("signed-out guidance, public summaries, unavailable rows, status filters and pagination", async ({ page }) => {
     await page.goto("/pipeline");
     await expect(page.getByRole("heading", { name: "Sign in to view your Pipeline" })).toBeVisible();
-    await login(page, "owner@example.test");
+    await login(page, PIPELINE_OWNER_EMAIL);
 
     await expect(page.getByRole("heading", { name: "My Pipeline" })).toBeVisible();
     const competitionLink = page.getByRole("link", { name: "Pipeline Browser Competition 22", exact: true });
@@ -66,20 +69,21 @@ test.describe.serial("Pipeline browser acceptance on disposable PostgreSQL", () 
       { times: 1 },
     );
 
-    await login(page, "owner@example.test");
-    await expect(page.getByRole("alert")).toContainText("HTTP 503");
-    await page.getByRole("button", { name: "Retry", exact: true }).click();
+    await login(page, PIPELINE_OWNER_EMAIL);
+    const pipelineAlert = page.getByRole("main").getByRole("alert");
+    await expect(pipelineAlert).toContainText("HTTP 503");
+    await pipelineAlert.getByRole("button", { name: "Retry", exact: true }).click();
     await expect(page.getByRole("link", { name: "Pipeline Browser Competition 22" })).toBeVisible();
     expect(failedRequests).toBe(1);
 
     await logout(page);
     await expect(page.getByText("Pipeline Browser Competition 22")).toHaveCount(0);
-    await login(page, "outsider@example.test");
+    await login(page, PIPELINE_OUTSIDER_EMAIL);
     await expect(page.getByRole("heading", { name: "No pipeline entries match" })).toBeVisible();
     await expect(page.getByText("Pipeline Browser Competition 22")).toHaveCount(0);
 
     await logout(page);
-    await login(page, "owner@example.test");
+    await login(page, PIPELINE_OWNER_EMAIL);
     await expect(page.getByRole("link", { name: "Pipeline Browser Competition 22" })).toBeVisible();
   });
 });
