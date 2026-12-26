@@ -78,6 +78,24 @@ class VerificationError(RuntimeError):
     pass
 
 
+class PrepareDiagnosticFailure(VerificationError):
+    ALLOWED_CATEGORIES = {
+        "docker_executable_unavailable",
+        "docker_command_timeout",
+        "docker_command_nonzero_exit",
+        "docker_command_execution_error",
+        "invalid_inspection_json",
+        "ownership_identity_validation_failed",
+        "unexpected_preexisting_resources",
+    }
+
+    def __init__(self, category):
+        self.category = (
+            category if category in self.ALLOWED_CATEGORIES else "prepare_operation_failed"
+        )
+        super().__init__(self.category)
+
+
 class RuntimeBoundaryError(VerificationError):
     def __init__(self, category, detail=None):
         allowed = {
@@ -145,6 +163,18 @@ class CommandTimeoutError(VerificationError):
             f"deadline overshoot={self.overshoot_seconds:.3f}s"
             + ("; Pipe-reader/output-draining failure; output unavailable" if output_failed else "")
         )
+
+
+class CommandExecutableUnavailableError(VerificationError):
+    """The process launcher could not start the requested executable."""
+
+
+class CommandNonzeroExitError(VerificationError):
+    """A contained child exited nonzero; raw output stays suppressed."""
+
+    def __init__(self, returncode):
+        self.returncode = returncode
+        super().__init__(f"Child command failed (exit {returncode}); output suppressed")
 
 
 # Exact fixed messages emitted by the verifier's top-level stderr handler.
@@ -525,6 +555,7 @@ def _run_contained_command(args, *, env, cwd, timeout):
     deadline = time.monotonic() + timeout
     job = None
     process = None
+    executable_missing_marker = None
     if os.name == "nt":
         with runtime_boundary("Windows Job Object setup"):
             from app.discovery.windows_job import WindowsJob
@@ -532,9 +563,16 @@ def _run_contained_command(args, *, env, cwd, timeout):
             job = WindowsJob()
         # Gate the launcher on stdin until job assignment; no command can start
         # early and create descendants outside the job.
+        executable_missing_marker = "FYND_CHILD_EXECUTABLE_UNAVAILABLE:" + uuid.uuid4().hex
         gate = (
-            "import sys,subprocess; "
-            "sys.exit(subprocess.call(sys.argv[1:]) if sys.stdin.read(1) == 'G' else 1)"
+            "import sys,subprocess\n"
+            "if sys.stdin.read(1) != 'G': sys.exit(1)\n"
+            "try:\n"
+            " result = subprocess.call(sys.argv[1:])\n"
+            "except FileNotFoundError:\n"
+            f" sys.stderr.write({executable_missing_marker!r})\n"
+            " sys.exit(127)\n"
+            "sys.exit(result)\n"
         )
         args = [sys.executable, "-I", "-S", "-B", "-c", gate, *args]
     try:
@@ -626,9 +664,15 @@ def _run_contained_command(args, *, env, cwd, timeout):
             for stage in sorted(stages):
                 if f"FYND_BROWSER_FAILED:{stage}" in stderr.splitlines():
                     raise VerificationError(f"Browser lifecycle failed at {stage}")
-        raise VerificationError(
-            f"Child command failed (exit {process.returncode}); output suppressed"
-        )
+        if (
+            process.returncode == 127
+            and executable_missing_marker is not None
+            and stderr == executable_missing_marker.encode("ascii")
+        ):
+            raise CommandExecutableUnavailableError(
+                "Executable unavailable; details suppressed"
+            ) from None
+        raise CommandNonzeroExitError(process.returncode)
     return stdout
 
 
@@ -704,6 +748,12 @@ class VerificationRun:
         self.end = time.monotonic() + seconds
         self.work_end = self.end - 60  # Reserve cleanup and ambiguous-create discovery time.
         self.stage = "configuration"
+        self.prepare_current_stage = "not_started"
+        self.prepare_diagnostics = []
+        self.prepare_failure_category = None
+        self.prepare_subprocess_started = None
+        self.prepare_return_code_present = None
+        self.prepare_return_code = None
 
     def call(self, args, *, cleanup=False, limit=30, cwd=ROOT, deadline=None):
         if deadline is None:
@@ -763,7 +813,56 @@ class VerificationRun:
                 )
                 setattr(self, attr, ids[0])
 
-    def prepare(self):
+    def _prepare_step(self, name, operation):
+        self.prepare_current_stage = name
+        self.prepare_subprocess_started = None
+        self.prepare_return_code_present = None
+        self.prepare_return_code = None
+        try:
+            result = operation()
+        except PrepareDiagnosticFailure as exc:
+            category = exc.category
+            self.prepare_failure_category = category
+            self.prepare_diagnostics.append(
+                {
+                    "stage": name,
+                    "status": "failed",
+                    "failure_category": category,
+                    "subprocess_started": self.prepare_subprocess_started,
+                    "return_code_present": self.prepare_return_code_present,
+                    "return_code": self.prepare_return_code,
+                }
+            )
+            self._emit_prepare_diagnostics("failed")
+            raise
+        except BaseException:
+            category = "prepare_operation_failed"
+            self.prepare_failure_category = category
+            self.prepare_diagnostics.append(
+                {
+                    "stage": name,
+                    "status": "failed",
+                    "failure_category": category,
+                    "subprocess_started": self.prepare_subprocess_started,
+                    "return_code_present": self.prepare_return_code_present,
+                    "return_code": self.prepare_return_code,
+                }
+            )
+            self._emit_prepare_diagnostics("failed")
+            raise
+        self.prepare_diagnostics.append(
+            {
+                "stage": name,
+                "status": "success",
+                "failure_category": None,
+                "subprocess_started": self.prepare_subprocess_started,
+                "return_code_present": self.prepare_return_code_present,
+                "return_code": self.prepare_return_code,
+            }
+        )
+        return result
+
+    def _validate_revision_metadata(self):
         # Resolve only script metadata: no env.py, application import or connection.
         from alembic.config import Config
         from alembic.script import ScriptDirectory
@@ -773,7 +872,11 @@ class VerificationRun:
         known = {r.revision for r in ScriptDirectory.from_config(config).walk_revisions()}
         if self.revision not in known:
             raise VerificationError("Supply an exact reviewed migration revision")
-        self.context = self.docker("context", "show").strip()
+
+    def _show_docker_context(self):
+        return self.docker("context", "show").strip()
+
+    def _inspect_docker_context(self):
         info = json.loads(self.docker("context", "inspect", self.context))
         if len(info) != 1 or info[0]["Endpoints"]["docker"]["Host"] not in {
             "npipe:////./pipe/docker_engine",
@@ -782,22 +885,156 @@ class VerificationRun:
             raise VerificationError(
                 "This Windows runner requires a local Docker named-pipe context"
             )
-        self.discover_owned()
-        # Also reject any preexisting resource with this project, regardless of run label.
-        for args in (("ps", "-aq"), ("network", "ls", "-q"), ("volume", "ls", "-q")):
-            if self.docker(
-                *args, "--filter", f"label=com.docker.compose.project={self.project}"
-            ).strip():
-                raise VerificationError("Project containers, networks or volumes already exist")
+
+    def _scan_existing_resources(self):
+        run_label = f"label={RUN_LABEL}={self.nonce}"
+        project_label = f"label=com.docker.compose.project={self.project}"
+        containers = self._prepare_step(
+            "run_project_labeled_container_discovery",
+            lambda: self._prepare_list(("ps", "-aq", "--no-trunc"), (run_label, project_label)),
+        )
+        networks = self._prepare_step(
+            "run_project_labeled_network_discovery",
+            lambda: self._prepare_list(
+                ("network", "ls", "-q", "--no-trunc"), (run_label, project_label)
+            ),
+        )
+        self._prepare_step(
+            "owned_container_inspection_identity_validation",
+            lambda: self._validate_prepare_owned_resource(containers, network=False),
+        )
+        self._prepare_step(
+            "owned_network_inspection_identity_validation",
+            lambda: self._validate_prepare_owned_resource(networks, network=True),
+        )
+        for name, args in (
+            (
+                "project_labeled_container_inventory_check",
+                ("ps", "-aq", "--filter", project_label),
+            ),
+            (
+                "project_labeled_network_inventory_check",
+                ("network", "ls", "-q", "--filter", project_label),
+            ),
+            (
+                "project_labeled_volume_inventory_check",
+                ("volume", "ls", "-q", "--filter", project_label),
+            ),
+        ):
+            self._prepare_step(
+                name,
+                lambda args=args: self._reject_project_inventory(args),
+            )
+
+    def _prepare_command(self, args):
+        try:
+            result = self.docker(*args)
+        except (CommandExecutableUnavailableError, FileNotFoundError):
+            self.prepare_subprocess_started = False
+            self.prepare_return_code_present = False
+            raise PrepareDiagnosticFailure("docker_executable_unavailable") from None
+        except (CommandTimeoutError, subprocess.TimeoutExpired):
+            self.prepare_subprocess_started = True
+            self.prepare_return_code_present = False
+            raise PrepareDiagnosticFailure("docker_command_timeout") from None
+        except (CommandNonzeroExitError, subprocess.CalledProcessError) as exc:
+            self.prepare_subprocess_started = True
+            self.prepare_return_code_present = True
+            returncode = exc.returncode
+            if type(returncode) is int and -(2**31) <= returncode < 2**31:
+                self.prepare_return_code = returncode
+            raise PrepareDiagnosticFailure("docker_command_nonzero_exit") from None
+        except Exception:
+            self.prepare_subprocess_started = None
+            self.prepare_return_code_present = None
+            raise PrepareDiagnosticFailure("docker_command_execution_error") from None
+        self.prepare_subprocess_started = True
+        self.prepare_return_code_present = True
+        return result
+
+    def _prepare_list(self, command, labels):
+        args = (*command, "--filter", labels[0], "--filter", labels[1])
+        ids = self._prepare_command(args).split()
+        if len(ids) > 1:
+            raise PrepareDiagnosticFailure("unexpected_preexisting_resources")
+        return ids
+
+    def _validate_prepare_owned_resource(self, ids, *, network):
+        if not ids:
+            return
+        attribute = "network_id" if network else "container_id"
+        previous = getattr(self, attribute)
+        if previous is not None and previous != ids[0]:
+            raise PrepareDiagnosticFailure("ownership_identity_validation_failed")
+        command = ("network", "inspect", ids[0]) if network else ("inspect", ids[0])
+        output = self._prepare_command(command)
+        try:
+            rows = json.loads(output)
+            if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+                raise ValueError
+        except Exception:
+            raise PrepareDiagnosticFailure("invalid_inspection_json") from None
+        try:
+            assert_owned(
+                rows[0],
+                resource_id=ids[0],
+                project=self.project,
+                nonce=self.nonce,
+                network=network,
+            )
+        except Exception:
+            raise PrepareDiagnosticFailure("ownership_identity_validation_failed") from None
+        setattr(self, attribute, ids[0])
+
+    def _reject_project_inventory(self, args):
+        if self._prepare_command(args).strip():
+            raise PrepareDiagnosticFailure("unexpected_preexisting_resources")
+
+    def _reserve_loopback_port(self):
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
-            port = listener.getsockname()[1]
+            return listener.getsockname()[1]
+
+    def _prepare_connection_configuration(self, port):
         # Port is released before Docker binds. A collision must fail startup, never retry/reuse.
         password = secrets.token_urlsafe(48)
         self.env.update(FYND_TEST_PG_HOST_PORT=str(port), FYND_TEST_PG_PASSWORD=password)
         self.env["DATABASE_URL"] = (
             f"postgresql+psycopg://fynd_test_user:{password}@127.0.0.1:{port}/fynd_test"
         )
+
+    def _emit_prepare_diagnostics(self, status):
+        payload = {
+            "current_stage": self.prepare_current_stage,
+            "status": status,
+            "failure_category": self.prepare_failure_category,
+            "subprocess_started": self.prepare_subprocess_started,
+            "return_code_present": self.prepare_return_code_present,
+            "return_code": self.prepare_return_code,
+            "creation_attempted": self.creation_attempted,
+            "stages": self.prepare_diagnostics,
+        }
+        try:
+            print(
+                "FYND_PREPARE_DIAGNOSTIC:" + json.dumps(payload, separators=(",", ":")),
+                flush=True,
+            )
+        except Exception:
+            # Diagnostics must never mask a verification result or alter cleanup.
+            pass
+
+    def prepare(self):
+        self._prepare_step("alembic_revision_metadata_validation", self._validate_revision_metadata)
+        self.context = self._prepare_step("docker_context_show", self._show_docker_context)
+        self._prepare_step("docker_context_inspect_validation", self._inspect_docker_context)
+        self._scan_existing_resources()
+        port = self._prepare_step("loopback_port_reservation", self._reserve_loopback_port)
+        self._prepare_step(
+            "temporary_connection_configuration",
+            lambda: self._prepare_connection_configuration(port),
+        )
+        self.prepare_current_stage = "complete"
+        self._emit_prepare_diagnostics("success")
 
     def create(self):
         override = {
@@ -948,9 +1185,9 @@ class VerificationRun:
                 cwd=API,
                 limit=900,
             )
-            if "FYND_BROWSER_LIFECYCLE_PASSED" not in output.splitlines():
+            if "FYND_BROWSER_ACCEPTANCE_PASSED" not in output.splitlines():
                 raise VerificationError("Browser lifecycle success was not confirmed")
-            print("Browser lifecycle spec: passed (mock mailbox; no real email)")
+            print("Browser acceptance tests: passed (mock mailbox; no real email)")
             return
         for module in SUITES[self.suite]:
             self.test_module(module)
@@ -1071,8 +1308,13 @@ class VerificationRun:
                     "Manual cleanup may be required. No unrelated resources were selected."
                 ) from None
         if failure:
+            cleanup_result = (
+                "cleanup completed"
+                if self.creation_attempted
+                else "cleanup not required; resource creation was not attempted"
+            )
             raise VerificationError(
-                f"{failure}; cleanup completed; {_resource_identifiers(self)}; {source_identity}"
+                f"{failure}; {cleanup_result}; {_resource_identifiers(self)}; {source_identity}"
             ) from None
         print(f"PASS: exact disposable project removed: {_resource_identifiers(self)}")
 

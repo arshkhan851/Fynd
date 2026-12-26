@@ -129,10 +129,12 @@ def test_api_ownership_listing_history_delete_and_validation():
     app.dependency_overrides[pipeline_db] = lambda: db
     with TestClient(app) as client:
         db.scalar.return_value = row
+        db.execute.return_value.one_or_none.return_value = None
         assert client.get(f"/api/v1/me/pipeline/{row.id}").status_code == 200
         db.scalars.return_value.all.return_value = []
         assert client.get(f"/api/v1/me/pipeline/{row.id}/history").json()["items"] == []
         db.scalar.return_value = 0
+        db.execute.return_value.all.return_value = []
         assert client.get("/api/v1/me/pipeline").json()["total"] == 0
         db.scalar.return_value = None
         for method, suffix, data in [
@@ -163,6 +165,147 @@ def test_api_ownership_listing_history_delete_and_validation():
             ).status_code
             == 422
         )
+
+
+def _pipeline_client(db, user_id):
+    app = FastAPI()
+    app.include_router(router, prefix="/api/v1")
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=user_id)
+    app.dependency_overrides[pipeline_db] = lambda: db
+    return TestClient(app)
+
+
+def _competition(**overrides):
+    values = {
+        "id": 41,
+        "title": "Public competition",
+        "publication_state": "published",
+        "duplicate_of_id": None,
+        "registration_deadline_on": None,
+        "registration_deadline_at": None,
+        "event_starts_on": None,
+        "event_starts_at": None,
+        "event_ends_on": None,
+        "event_ends_at": None,
+    }
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def test_pipeline_listing_serializes_public_competition_summary_and_public_organizers():
+    row = record()
+    competition = _competition(
+        registration_deadline_on=datetime(2027, 1, 2).date(),
+        event_starts_on=datetime(2027, 1, 10).date(),
+    )
+    db = MagicMock()
+    db.scalar.return_value = 1
+    db.execute.return_value.all.return_value = [(row, competition, ["Public Organizer"])]
+
+    with _pipeline_client(db, row.user_id) as client:
+        response = client.get("/api/v1/me/pipeline")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["total"] == 1
+    assert payload["items"][0]["competition"] == {
+        "id": 41,
+        "title": "Public competition",
+        "registration_deadline_on": "2027-01-02",
+        "registration_deadline_at": None,
+        "event_starts_on": "2027-01-10",
+        "event_starts_at": None,
+        "event_ends_on": None,
+        "event_ends_at": None,
+        "organizer_names": ["Public Organizer"],
+    }
+    assert "description" not in payload["items"][0]["competition"]
+    assert db.execute.call_count == 1
+    statement = db.execute.call_args.args[0]
+    outer_join = next(join for join in statement.get_final_froms() if hasattr(join, "onclause"))
+    join_condition = str(outer_join.onclause.compile())
+    assert "publication_state" in join_condition
+    assert "title IS NOT NULL" in join_condition
+    assert "duplicate_of_id IS NULL" in join_condition
+
+
+def test_hidden_and_orphaned_competitions_keep_pipeline_entries_with_null_summary():
+    first = record()
+    second = record()
+    second.competition_id = None
+    db = MagicMock()
+    db.scalar.return_value = 2
+    db.execute.return_value.all.return_value = [(first, None, None), (second, None, None)]
+
+    with _pipeline_client(db, first.user_id) as client:
+        response = client.get("/api/v1/me/pipeline")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["total"] == 2
+    assert [item["id"] for item in payload["items"]] == [str(first.id), str(second.id)]
+    assert [item["competition"] for item in payload["items"]] == [None, None]
+
+
+def test_pipeline_detail_uses_same_public_visibility_and_summary_fields():
+    row = record()
+    competition = _competition()
+    db = MagicMock()
+    db.scalar.return_value = row
+    db.execute.return_value.one_or_none.return_value = (competition, ["Organizer A", "Organizer B"])
+
+    with _pipeline_client(db, row.user_id) as client:
+        response = client.get(f"/api/v1/me/pipeline/{row.id}")
+
+    assert response.status_code == 200
+    assert response.json()["competition"]["organizer_names"] == ["Organizer A", "Organizer B"]
+    assert response.json()["competition"]["title"] == "Public competition"
+    statement = db.execute.call_args.args[0]
+    sql = str(statement.compile())
+    assert "publication_state" in sql
+    assert "duplicate_of_id IS NULL" in sql
+
+
+def test_hidden_pipeline_detail_returns_null_summary_without_hiding_owned_entry():
+    row = record()
+    db = MagicMock()
+    db.scalar.return_value = row
+    db.execute.return_value.one_or_none.return_value = None
+
+    with _pipeline_client(db, row.user_id) as client:
+        response = client.get(f"/api/v1/me/pipeline/{row.id}")
+
+    assert response.status_code == 200
+    assert response.json()["id"] == str(row.id)
+    assert response.json()["competition"] is None
+
+
+def test_pipeline_filters_and_pagination_apply_to_owned_records_without_join_multiplication():
+    rows = [(record(), None, None) for _ in range(25)]
+    db = MagicMock()
+    db.scalar.return_value = 25
+    db.execute.return_value.all.return_value = rows[:2]
+    user_id = rows[0][0].user_id
+    for row, _, _ in rows:
+        row.user_id = user_id
+
+    with _pipeline_client(db, user_id) as client:
+        response = client.get(
+            "/api/v1/me/pipeline?limit=2&offset=4&status=preparing&archived=false"
+        )
+
+    assert response.status_code == 200
+    assert response.json()["total"] == 25
+    assert len(response.json()["items"]) == 2
+    assert response.json()["limit"] == 2
+    assert response.json()["offset"] == 4
+    assert db.scalar.call_count == 1
+    assert db.execute.call_count == 1
+    count_sql = str(db.scalar.call_args.args[0].compile())
+    page_sql = str(db.execute.call_args.args[0].compile())
+    assert "user_id" in count_sql and "user_id" in page_sql
+    assert "status" in count_sql and "status" in page_sql
+    assert "archived_at IS NULL" in count_sql and "archived_at IS NULL" in page_sql
 
 
 def test_foreign_keys_and_active_uniqueness_preserve_orphans():

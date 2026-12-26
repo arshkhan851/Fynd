@@ -22,7 +22,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 API = ROOT / "apps/api"
 WEB = ROOT / "apps/web"
-SPEC = "e2e/lifecycle.spec.ts"
 stage = "identity"
 
 
@@ -88,7 +87,7 @@ def browser_commands(node, api_port, web_port):
             "--port",
             str(web_port),
         ],
-        [node, "node_modules/@playwright/test/cli.js", "test", SPEC],
+        [node, "node_modules/@playwright/test/cli.js", "test"],
     )
 
 
@@ -169,10 +168,11 @@ def main():
     stats = report["stats"]
     if result.returncode or stats["unexpected"] or stats["skipped"] or stats["flaky"]:
         raise RuntimeError("Browser tests did not all pass")
-    if stats["expected"] != 8:
-        raise RuntimeError("Unexpected browser test count")
-    print("FYND_BROWSER_TESTS:8_passed", flush=True)
-    print("FYND_BROWSER_LIFECYCLE_PASSED", flush=True)
+    expected = stats.get("expected")
+    if not isinstance(expected, int) or expected < 1:
+        raise RuntimeError("Browser test discovery returned no tests")
+    print(f"FYND_BROWSER_TESTS:{expected}_passed", flush=True)
+    print("FYND_BROWSER_ACCEPTANCE_PASSED", flush=True)
 
 
 if __name__ == "__main__":

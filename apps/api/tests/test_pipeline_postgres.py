@@ -1,11 +1,14 @@
 """Real PostgreSQL acceptance; run only via the guarded pipeline suite."""
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 from threading import Barrier
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
 from integration_database_guard import (
     finish_persistence_worker,
     guard_isolated_postgres_integration_tests,
@@ -14,10 +17,19 @@ from sqlalchemy import delete, event, func, inspect, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.auth.dependencies import get_current_user
 from app.auth.models import User
-from app.database import engine
-from app.models import Competition, ParticipationEvent, ParticipationRecord, SavedCompetition
+from app.database import engine, get_db
+from app.models import (
+    Competition,
+    CompetitionOrganizer,
+    Organizer,
+    ParticipationEvent,
+    ParticipationRecord,
+    SavedCompetition,
+)
 from app.pipeline import service
+from app.pipeline.router import router as pipeline_router
 from app.pipeline.schemas import CreateEntry, UpdateEntry
 
 pytestmark = pytest.mark.integration
@@ -43,6 +55,118 @@ def add(db, user, competition):
 
 def count(db, model, **filters):
     return db.scalar(select(func.count()).select_from(model).filter_by(**filters))
+
+
+def pipeline_client(user_id):
+    app = FastAPI()
+    app.include_router(pipeline_router, prefix="/api/v1")
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=user_id)
+
+    def request_session():
+        with Session(engine) as request_db:
+            yield request_db
+
+    app.dependency_overrides[get_db] = request_session
+    return TestClient(app)
+
+
+def test_http_pipeline_summaries_follow_public_visibility_and_preserve_orphans(fixture):
+    db, user_id, competition_ids = fixture
+    public_id, hidden_id = competition_ids
+    public = db.get(Competition, public_id)
+    public.title = "HTTP Public Pipeline Competition"
+    public.registration_deadline_on = date(2027, 3, 4)
+    public.event_starts_on = date(2027, 3, 10)
+    public.event_ends_on = date(2027, 3, 12)
+    organizer = Organizer(name="HTTP Public Organizer")
+    db.add(organizer)
+    db.flush()
+    db.add(CompetitionOrganizer(competition_id=public_id, organizer_id=organizer.id))
+    public_record = add(db, user_id, public_id)
+
+    hidden_record = add(db, user_id, hidden_id)
+    hidden = db.get(Competition, hidden_id)
+    hidden.publication_state = "unpublished"
+    hidden.is_published = False
+
+    duplicate = Competition(
+        title="HTTP Redirected Competition", is_published=True, publication_state="published"
+    )
+    orphan = Competition(
+        title="HTTP Deleted Competition", is_published=True, publication_state="published"
+    )
+    db.add_all([duplicate, orphan])
+    db.commit()
+    duplicate_record = add(db, user_id, duplicate.id)
+    orphan_record = add(db, user_id, orphan.id)
+    duplicate.duplicate_of_id = public_id
+    db.delete(orphan)
+    db.commit()
+    db.expire_all()
+
+    with pipeline_client(user_id) as client:
+        response = client.get("/api/v1/me/pipeline?limit=50&offset=0")
+        public_detail = client.get(f"/api/v1/me/pipeline/{public_record.id}")
+        hidden_detail = client.get(f"/api/v1/me/pipeline/{hidden_record.id}")
+        duplicate_detail = client.get(f"/api/v1/me/pipeline/{duplicate_record.id}")
+        orphan_detail = client.get(f"/api/v1/me/pipeline/{orphan_record.id}")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["total"] == 4
+    by_id = {item["id"]: item for item in payload["items"]}
+    assert by_id[str(public_record.id)]["competition"] == {
+        "id": public_id,
+        "title": "HTTP Public Pipeline Competition",
+        "registration_deadline_on": "2027-03-04",
+        "registration_deadline_at": None,
+        "event_starts_on": "2027-03-10",
+        "event_starts_at": None,
+        "event_ends_on": "2027-03-12",
+        "event_ends_at": None,
+        "organizer_names": ["HTTP Public Organizer"],
+    }
+    assert by_id[str(hidden_record.id)]["competition"] is None
+    assert by_id[str(duplicate_record.id)]["competition"] is None
+    assert by_id[str(orphan_record.id)]["competition_id"] is None
+    assert by_id[str(orphan_record.id)]["competition"] is None
+    assert public_detail.status_code == 200
+    assert public_detail.json()["competition"]["id"] == public_id
+    assert hidden_detail.status_code == 200
+    assert duplicate_detail.status_code == 200
+    assert orphan_detail.status_code == 200
+    assert hidden_detail.json()["competition"] is None
+    assert duplicate_detail.json()["competition"] is None
+    assert orphan_detail.json()["competition"] is None
+
+
+def test_http_pipeline_detail_visibility_and_foreign_owner_access(fixture):
+    db, user_id, competition_ids = fixture
+    public_record = add(db, user_id, competition_ids[0])
+    hidden_record = add(db, user_id, competition_ids[1])
+    hidden = db.get(Competition, competition_ids[1])
+    hidden.publication_state = "unpublished"
+    hidden.is_published = False
+    db.commit()
+    outsider = User(email=f"{uuid4()}@example.test", is_active=True)
+    db.add(outsider)
+    db.commit()
+
+    with pipeline_client(user_id) as client:
+        public_response = client.get(f"/api/v1/me/pipeline/{public_record.id}")
+        hidden_response = client.get(f"/api/v1/me/pipeline/{hidden_record.id}")
+    with pipeline_client(outsider.id) as client:
+        foreign_detail = client.get(f"/api/v1/me/pipeline/{public_record.id}")
+        foreign_list = client.get("/api/v1/me/pipeline")
+
+    assert public_response.status_code == 200
+    assert public_response.json()["competition"]["id"] == competition_ids[0]
+    assert hidden_response.status_code == 200
+    assert hidden_response.json()["id"] == str(hidden_record.id)
+    assert hidden_response.json()["competition"] is None
+    assert foreign_detail.status_code == 404
+    assert foreign_list.status_code == 200
+    assert foreign_list.json()["items"] == []
 
 
 def parallel(work):

@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -39,11 +40,13 @@ def test_unknown_suite_and_module_rejected():
 )
 def test_scoped_failure_blocks_later_work_and_cleans_up(monkeypatch, suite, stage):
     run = runner.VerificationRun("exact", env={}, suite=suite)
+    run.creation_attempted = stage != "prepare"
     stages = ["prepare", "create", "start", "verify_runtime", "migrate", "tests"]
     for name in stages + ["cleanup"]:
         monkeypatch.setattr(run, name, Mock())
     getattr(run, stage).side_effect = runner.VerificationError("private")
-    with pytest.raises(runner.VerificationError, match="cleanup completed"):
+    expected_cleanup = "cleanup not required" if stage == "prepare" else "cleanup completed"
+    with pytest.raises(runner.VerificationError, match=expected_cleanup):
         run.execute()
     for name in stages[stages.index(stage) + 1 :]:
         getattr(run, name).assert_not_called()
@@ -53,7 +56,7 @@ def test_scoped_failure_blocks_later_work_and_cleans_up(monkeypatch, suite, stag
 def test_browser_scope_uses_contained_worker_only(monkeypatch):
     run = runner.VerificationRun("exact", env={}, suite="browser")
     monkeypatch.setattr(run, "verify_runtime", Mock())
-    run.call = Mock(return_value="FYND_BROWSER_LIFECYCLE_PASSED\n")
+    run.call = Mock(return_value="FYND_BROWSER_ACCEPTANCE_PASSED\n")
     run.tests()
     assert run.call.call_args.args[0] == [
         sys.executable,
@@ -65,7 +68,7 @@ def test_browser_scope_uses_contained_worker_only(monkeypatch):
     run.verify_runtime.assert_called_once()
 
 
-@pytest.mark.parametrize("output", ["", "8 skipped", "prefix FYND_BROWSER_LIFECYCLE_PASSED"])
+@pytest.mark.parametrize("output", ["", "8 skipped", "prefix FYND_BROWSER_ACCEPTANCE_PASSED"])
 def test_browser_requires_exact_success_marker(monkeypatch, output):
     run = runner.VerificationRun("exact", env={}, suite="browser")
     monkeypatch.setattr(run, "verify_runtime", Mock())
@@ -78,7 +81,7 @@ def test_browser_commands_have_no_migrations_or_unrelated_specs():
     from tests.run_lifecycle_e2e import browser_commands
 
     commands = browser_commands("node", 31001, 31002)
-    assert commands[-1][-2:] == ["test", "e2e/lifecycle.spec.ts"]
+    assert commands[-1][-1] == "test"
     assert "--no-access-log" in commands[0]
     assert "127.0.0.1" in commands[0] and "127.0.0.1" in commands[2]
     assert not any("migration_runner" in command or "pytest" in command for command in commands)
@@ -145,7 +148,7 @@ def test_runtime_python_boundaries_block_later_stages(monkeypatch, category):
         run.execute()
     assert category in str(error.value)
     assert "private-diagnostic-secret" not in str(error.value)
-    assert "cleanup completed" in str(error.value)
+    assert "cleanup not required" in str(error.value)
     assert "runner_sha256=" in str(error.value)
     run.cleanup.assert_called_once()
     run.migrate.assert_not_called()
@@ -901,11 +904,506 @@ def test_prepare_refuses_preexisting_project_volume(monkeypatch):
         return ""
 
     monkeypatch.setattr(run, "docker", docker)
-    with pytest.raises(runner.VerificationError, match="volumes already exist"):
+    with pytest.raises(runner.PrepareDiagnosticFailure, match="unexpected_preexisting_resources"):
         run.prepare()
     assert any(args[0] == "volume" for args in calls)
     assert not any(args[0] == "compose" for args in calls)
     assert "FYND_TEST_PG_HOST_PORT" not in run.env
+
+
+PREPARE_STAGES = (
+    "alembic_revision_metadata_validation",
+    "docker_context_show",
+    "docker_context_inspect_validation",
+    "run_project_labeled_container_discovery",
+    "run_project_labeled_network_discovery",
+    "owned_container_inspection_identity_validation",
+    "owned_network_inspection_identity_validation",
+    "project_labeled_container_inventory_check",
+    "project_labeled_network_inventory_check",
+    "project_labeled_volume_inventory_check",
+    "loopback_port_reservation",
+    "temporary_connection_configuration",
+)
+
+
+PREPARE_METHODS = (
+    "_validate_revision_metadata",
+    "_show_docker_context",
+    "_inspect_docker_context",
+    "_reserve_loopback_port",
+    "_prepare_connection_configuration",
+)
+
+PREPARE_METHOD_STAGE_MAP = {
+    "alembic_revision_metadata_validation": "_validate_revision_metadata",
+    "docker_context_show": "_show_docker_context",
+    "docker_context_inspect_validation": "_inspect_docker_context",
+    "loopback_port_reservation": "_reserve_loopback_port",
+    "temporary_connection_configuration": "_prepare_connection_configuration",
+}
+
+
+def stub_prepare_boundaries(monkeypatch, run):
+    results = {
+        "_validate_revision_metadata": None,
+        "_show_docker_context": "local-context",
+        "_inspect_docker_context": None,
+        "_reserve_loopback_port": 32123,
+        "_prepare_connection_configuration": None,
+    }
+    for name in PREPARE_METHODS:
+        result = results[name]
+        monkeypatch.setattr(run, name, Mock(return_value=result))
+
+
+def inventory_stage_for_args(args):
+    if args[:2] == ("ps", "-aq"):
+        return (
+            "run_project_labeled_container_discovery"
+            if "--no-trunc" in args
+            else "project_labeled_container_inventory_check"
+        )
+    if args[:2] == ("network", "ls"):
+        return (
+            "run_project_labeled_network_discovery"
+            if "--no-trunc" in args
+            else "project_labeled_network_inventory_check"
+        )
+    if args[:2] == ("volume", "ls"):
+        return "project_labeled_volume_inventory_check"
+    if args and args[0] == "inspect":
+        return "owned_container_inspection_identity_validation"
+    if args[:2] == ("network", "inspect"):
+        return "owned_network_inspection_identity_validation"
+    return None
+
+
+def setup_inventory_prepare(monkeypatch, run, docker):
+    stub_prepare_boundaries(monkeypatch, run)
+    monkeypatch.setattr(run, "docker", docker)
+
+
+def prepare_diagnostic(capsys):
+    output = capsys.readouterr().out
+    lines = [line for line in output.splitlines() if line.startswith("FYND_PREPARE_DIAGNOSTIC:")]
+    assert lines
+    return json.loads(lines[-1].split(":", 1)[1]), output
+
+
+@pytest.mark.parametrize("failed_stage", tuple(PREPARE_METHOD_STAGE_MAP))
+def test_prepare_failure_reports_fixed_substage_and_keeps_cleanup_noop(
+    monkeypatch, capsys, failed_stage
+):
+    run = runner.VerificationRun("exact", env={})
+    stub_prepare_boundaries(monkeypatch, run)
+    monkeypatch.setattr(run, "_scan_existing_resources", Mock())
+    secret_text = "private exception text with password=not-for-output"
+    method = PREPARE_METHOD_STAGE_MAP[failed_stage]
+    monkeypatch.setattr(run, method, Mock(side_effect=RuntimeError(secret_text)))
+    cleanup = Mock()
+    monkeypatch.setattr(run, "cleanup", cleanup)
+
+    with pytest.raises(runner.VerificationError) as error:
+        run.execute()
+
+    message = str(error.value)
+    diagnostic, output = prepare_diagnostic(capsys)
+    assert diagnostic["current_stage"] == failed_stage
+    assert diagnostic["status"] == "failed"
+    expected_category = "prepare_operation_failed"
+    assert diagnostic["failure_category"] == expected_category
+    assert diagnostic["creation_attempted"] is False
+    assert diagnostic["stages"][-1] == {
+        "stage": failed_stage,
+        "status": "failed",
+        "failure_category": expected_category,
+        "subprocess_started": None,
+        "return_code_present": None,
+        "return_code": None,
+    }
+    assert secret_text not in output + message
+    assert "password=not-for-output" not in output + message
+    assert "cleanup not required; resource creation was not attempted" in message
+    assert "cleanup completed" not in message
+    cleanup.assert_called_once_with()
+    assert run.creation_attempted is False
+
+
+def test_successful_prepare_reports_completed_stages(monkeypatch, capsys):
+    run = runner.VerificationRun("exact", env={})
+    calls = []
+
+    def docker(*args):
+        calls.append(args)
+        return ""
+
+    setup_inventory_prepare(monkeypatch, run, docker)
+
+    run.prepare()
+
+    diagnostic, _output = prepare_diagnostic(capsys)
+    assert diagnostic["current_stage"] == "complete"
+    assert diagnostic["status"] == "success"
+    assert diagnostic["failure_category"] is None
+    assert diagnostic["creation_attempted"] is False
+    assert [entry["stage"] for entry in diagnostic["stages"]] == list(PREPARE_STAGES)
+    assert all(entry["status"] == "success" for entry in diagnostic["stages"])
+    assert all(entry["failure_category"] is None for entry in diagnostic["stages"])
+    assert all(entry["return_code"] is None for entry in diagnostic["stages"])
+    assert all(getattr(run, name).call_count == 1 for name in PREPARE_METHODS)
+    assert calls[:2] == [
+        (
+            "ps",
+            "-aq",
+            "--no-trunc",
+            "--filter",
+            f"label={runner.RUN_LABEL}={run.nonce}",
+            "--filter",
+            f"label=com.docker.compose.project={run.project}",
+        ),
+        (
+            "network",
+            "ls",
+            "-q",
+            "--no-trunc",
+            "--filter",
+            f"label={runner.RUN_LABEL}={run.nonce}",
+            "--filter",
+            f"label=com.docker.compose.project={run.project}",
+        ),
+    ]
+
+
+@pytest.mark.parametrize(
+    "failed_stage",
+    [
+        "run_project_labeled_container_discovery",
+        "run_project_labeled_network_discovery",
+        "project_labeled_container_inventory_check",
+        "project_labeled_network_inventory_check",
+        "project_labeled_volume_inventory_check",
+    ],
+)
+def test_each_inventory_listing_failure_is_sanitized(monkeypatch, capsys, failed_stage):
+    run = runner.VerificationRun("exact", env={})
+    secret_text = "docker output containing protected-password"
+
+    def docker(*args):
+        if inventory_stage_for_args(args) == failed_stage:
+            raise RuntimeError(secret_text)
+        return ""
+
+    setup_inventory_prepare(monkeypatch, run, docker)
+    with pytest.raises(runner.VerificationError):
+        run.prepare()
+
+    diagnostic, output = prepare_diagnostic(capsys)
+    assert diagnostic["current_stage"] == failed_stage
+    assert diagnostic["failure_category"] == "docker_command_execution_error"
+    assert diagnostic["creation_attempted"] is False
+    assert diagnostic["subprocess_started"] is None
+    assert diagnostic["return_code_present"] is None
+    assert secret_text not in output
+
+
+@pytest.mark.parametrize("network", [False, True], ids=["container", "network"])
+def test_owned_inspection_failures_distinguish_command_json_and_ownership(
+    monkeypatch, capsys, network
+):
+    inspect_stage = (
+        "owned_network_inspection_identity_validation"
+        if network
+        else "owned_container_inspection_identity_validation"
+    )
+    discovery_stage = (
+        "run_project_labeled_network_discovery"
+        if network
+        else "run_project_labeled_container_discovery"
+    )
+    identifier = ("b" if network else "a") * 64
+
+    for failure_kind, expected_category in (
+        ("command", "docker_command_execution_error"),
+        ("json", "invalid_inspection_json"),
+        ("ownership", "ownership_identity_validation_failed"),
+    ):
+        run = runner.VerificationRun("exact", env={})
+
+        def docker(
+            *args,
+            _failure_kind=failure_kind,
+            _inspect_stage=inspect_stage,
+            _discovery_stage=discovery_stage,
+            _identifier=identifier,
+            _run=run,
+        ):
+            stage = inventory_stage_for_args(args)
+            if stage == _discovery_stage:
+                return _identifier
+            if stage == _inspect_stage:
+                if _failure_kind == "command":
+                    raise RuntimeError("raw inspect output must remain hidden")
+                if _failure_kind == "json":
+                    return "not valid json"
+                wrong_id = "c" * 64
+                return json.dumps([resource(_run, wrong_id, network=network)])
+            return ""
+
+        setup_inventory_prepare(monkeypatch, run, docker)
+        with pytest.raises(runner.VerificationError):
+            run.prepare()
+        diagnostic, output = prepare_diagnostic(capsys)
+        assert diagnostic["current_stage"] == inspect_stage
+        assert diagnostic["failure_category"] == expected_category
+        assert diagnostic["creation_attempted"] is False
+        assert "raw inspect output" not in output
+
+
+@pytest.mark.parametrize(
+    "failed_stage",
+    [
+        "project_labeled_container_inventory_check",
+        "project_labeled_network_inventory_check",
+        "project_labeled_volume_inventory_check",
+    ],
+)
+def test_unexpected_project_resources_are_rejected_and_reported(monkeypatch, capsys, failed_stage):
+    run = runner.VerificationRun("exact", env={})
+
+    def docker(*args):
+        return "resource-id" if inventory_stage_for_args(args) == failed_stage else ""
+
+    setup_inventory_prepare(monkeypatch, run, docker)
+    with pytest.raises(runner.PrepareDiagnosticFailure, match="unexpected_preexisting_resources"):
+        run.prepare()
+    diagnostic, output = prepare_diagnostic(capsys)
+    assert diagnostic["current_stage"] == failed_stage
+    assert diagnostic["failure_category"] == "unexpected_preexisting_resources"
+    assert "resource-id" not in output
+
+
+@pytest.mark.parametrize("network", [False, True], ids=["container", "network"])
+def test_owned_resources_are_inspected_and_validated(monkeypatch, capsys, network):
+    run = runner.VerificationRun("exact", env={})
+    identifier = ("b" if network else "a") * 64
+    discovery_stage = (
+        "run_project_labeled_network_discovery"
+        if network
+        else "run_project_labeled_container_discovery"
+    )
+
+    def docker(*args):
+        stage = inventory_stage_for_args(args)
+        if stage == discovery_stage:
+            return identifier
+        if stage in {
+            "owned_container_inspection_identity_validation",
+            "owned_network_inspection_identity_validation",
+        }:
+            return json.dumps([resource(run, identifier, network=network)])
+        return ""
+
+    setup_inventory_prepare(monkeypatch, run, docker)
+    run.prepare()
+    diagnostic, _output = prepare_diagnostic(capsys)
+    assert diagnostic["status"] == "success"
+    assert diagnostic["creation_attempted"] is False
+    assert getattr(run, "network_id" if network else "container_id") == identifier
+    assert all(stage["status"] == "success" for stage in diagnostic["stages"])
+
+
+@pytest.mark.parametrize(
+    ("failure_factory", "category", "started", "return_code_present", "return_code"),
+    [
+        (
+            lambda: FileNotFoundError("sensitive executable path"),
+            "docker_executable_unavailable",
+            False,
+            False,
+            None,
+        ),
+        (
+            lambda: runner.CommandTimeoutError(1.0),
+            "docker_command_timeout",
+            True,
+            False,
+            None,
+        ),
+        (
+            lambda: runner.CommandNonzeroExitError(37),
+            "docker_command_nonzero_exit",
+            True,
+            True,
+            37,
+        ),
+        (
+            lambda: RuntimeError("raw output with secret=never-print"),
+            "docker_command_execution_error",
+            None,
+            None,
+            None,
+        ),
+    ],
+    ids=["executable-not-found", "timeout", "nonzero-exit", "unexpected-error"],
+)
+def test_subprocess_failures_have_fixed_classification(
+    monkeypatch, capsys, failure_factory, category, started, return_code_present, return_code
+):
+    secret_text = str(failure_factory())
+
+    def command(*_args, **_kwargs):
+        raise failure_factory()
+
+    run = runner.VerificationRun("exact", env={}, command=command)
+    stub_prepare_boundaries(monkeypatch, run)
+    with pytest.raises(runner.PrepareDiagnosticFailure):
+        run.prepare()
+    diagnostic, output = prepare_diagnostic(capsys)
+    assert diagnostic["current_stage"] == "run_project_labeled_container_discovery"
+    assert diagnostic["failure_category"] == category
+    assert diagnostic["subprocess_started"] is started
+    assert diagnostic["return_code_present"] is return_code_present
+    assert diagnostic["return_code"] == return_code
+    assert diagnostic["stages"][-1]["subprocess_started"] is started
+    assert diagnostic["stages"][-1]["return_code_present"] is return_code_present
+    assert diagnostic["stages"][-1]["return_code"] == return_code
+    assert secret_text not in output
+
+
+@pytest.mark.parametrize("return_code", [1, 125, 127])
+def test_nonzero_docker_exit_code_is_reported_as_numeric_only(monkeypatch, capsys, return_code):
+    secret_output = "sensitive stderr with password=not-for-output"
+
+    def command(*_args, **_kwargs):
+        try:
+            raise RuntimeError(secret_output)
+        except RuntimeError as cause:
+            raise runner.CommandNonzeroExitError(return_code) from cause
+
+    run = runner.VerificationRun("exact", env={}, command=command)
+    stub_prepare_boundaries(monkeypatch, run)
+
+    with pytest.raises(runner.PrepareDiagnosticFailure):
+        run.prepare()
+
+    diagnostic, output = prepare_diagnostic(capsys)
+    assert diagnostic["failure_category"] == "docker_command_nonzero_exit"
+    assert diagnostic["subprocess_started"] is True
+    assert diagnostic["return_code_present"] is True
+    assert diagnostic["return_code"] == return_code
+    assert diagnostic["stages"][-1]["return_code"] == return_code
+    assert secret_output not in output
+    assert "password=not-for-output" not in output
+    assert str(return_code) in output
+
+
+def test_called_process_error_reports_only_numeric_exit_code(monkeypatch, capsys):
+    run = runner.VerificationRun("exact", env={})
+
+    def docker(*_args):
+        raise subprocess.CalledProcessError(
+            23,
+            ["docker", "secret-argument"],
+            stderr="private stderr text",
+        )
+
+    monkeypatch.setattr(run, "docker", docker)
+    with pytest.raises(runner.PrepareDiagnosticFailure):
+        run._prepare_step(
+            "run_project_labeled_container_discovery",
+            lambda: run._prepare_command(()),
+        )
+
+    diagnostic, output = prepare_diagnostic(capsys)
+    assert diagnostic["failure_category"] == "docker_command_nonzero_exit"
+    assert diagnostic["return_code"] == 23
+    assert diagnostic["stages"][-1]["return_code"] == 23
+    assert "secret-argument" not in output
+    assert "private stderr text" not in output
+
+
+def test_contained_gate_identifies_missing_target_executable(monkeypatch):
+    if os.name != "nt":
+        pytest.skip("Windows Job Object runner")
+    from app.discovery import windows_job
+
+    job = Mock()
+    monkeypatch.setattr(windows_job, "WindowsJob", Mock(return_value=job))
+    process = Mock(returncode=127)
+    process.communicate.return_value = (b"", b"")
+
+    def popen(args, **_kwargs):
+        gate = args[5]
+        compile(gate, "<contained-command-gate>", "exec")
+        match = re.search(r"sys\.stderr\.write\('([^']+)'\)", gate)
+        assert match is not None
+        process.communicate.return_value = (b"", match.group(1).encode("ascii"))
+        return process
+
+    monkeypatch.setattr(runner, "ContainedPopen", popen)
+    monkeypatch.setattr(runner, "_wait_launcher", Mock())
+    monkeypatch.setattr(runner, "_close_process_pipes", Mock())
+    monkeypatch.setattr(runner, "_verified_process_exit", Mock())
+
+    with pytest.raises(runner.CommandExecutableUnavailableError) as error:
+        runner._run_contained_command(["docker", "ps"], env={}, cwd=runner.ROOT, timeout=10)
+
+    assert "details suppressed" in str(error.value)
+    job.terminate_and_wait.assert_called_once()
+    job.close.assert_called_once()
+
+
+@pytest.mark.parametrize("valid_result", [False, True], ids=["empty", "valid"])
+def test_successful_subprocess_results_are_recorded_without_output(
+    monkeypatch, capsys, valid_result
+):
+    identifier = "a" * 64
+    calls = []
+    run = None
+
+    def command(args, **_kwargs):
+        calls.append(tuple(args))
+        if valid_result and "ps" in args and "-aq" in args and "--no-trunc" in args:
+            return identifier
+        if valid_result and tuple(args[-2:]) == ("inspect", identifier):
+            return json.dumps([resource(run, identifier)])
+        return ""
+
+    run = runner.VerificationRun("exact", env={}, command=command)
+    stub_prepare_boundaries(monkeypatch, run)
+    run.prepare()
+    diagnostic, output = prepare_diagnostic(capsys)
+    assert diagnostic["status"] == "success"
+    discovery = next(
+        item
+        for item in diagnostic["stages"]
+        if item["stage"] == "run_project_labeled_container_discovery"
+    )
+    assert discovery["subprocess_started"] is True
+    assert discovery["return_code_present"] is True
+    assert discovery["return_code"] is None
+    if valid_result:
+        inspect_stage = next(
+            item
+            for item in diagnostic["stages"]
+            if item["stage"] == "owned_container_inspection_identity_validation"
+        )
+        assert inspect_stage["subprocess_started"] is True
+        assert inspect_stage["return_code_present"] is True
+        assert inspect_stage["return_code"] is None
+        assert run.container_id == identifier
+    else:
+        inspect_stage = next(
+            item
+            for item in diagnostic["stages"]
+            if item["stage"] == "owned_container_inspection_identity_validation"
+        )
+        assert inspect_stage["subprocess_started"] is None
+        assert inspect_stage["return_code_present"] is None
+        assert inspect_stage["return_code"] is None
+    assert len(calls) == (6 if valid_result else 5)
+    assert output.startswith("FYND_PREPARE_DIAGNOSTIC:")
 
 
 def test_create_rechecks_project_volumes_before_migration(monkeypatch):
@@ -1877,7 +2375,7 @@ def test_browser_worker_gates_and_scopes_execution(monkeypatch, failure, capsys)
         else None
     )
     monkeypatch.setattr(worker, "wait_http", waits)
-    stats = {"expected": 8, "unexpected": 0, "skipped": 0, "flaky": 0}
+    stats = {"expected": 10, "unexpected": 0, "skipped": 0, "flaky": 0}
     result = SimpleNamespace(returncode=0, stdout=json.dumps({"stats": stats}))
     calls = Mock(
         side_effect=[RuntimeError("private")]
@@ -1891,10 +2389,12 @@ def test_browser_worker_gates_and_scopes_execution(monkeypatch, failure, capsys)
     if failure:
         with pytest.raises(RuntimeError, match="private"):
             worker.main()
-        assert "FYND_BROWSER_LIFECYCLE_PASSED" not in capsys.readouterr().out
+        assert "FYND_BROWSER_ACCEPTANCE_PASSED" not in capsys.readouterr().out
     else:
         worker.main()
-        assert "FYND_BROWSER_LIFECYCLE_PASSED" in capsys.readouterr().out
+        output = capsys.readouterr().out
+        assert "FYND_BROWSER_ACCEPTANCE_PASSED" in output
+        assert "FYND_BROWSER_TESTS:10_passed" in output
     engine.dispose.assert_called_once()
     if failure == "identity":
         popen.assert_not_called()

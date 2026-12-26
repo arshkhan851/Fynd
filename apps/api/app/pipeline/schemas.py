@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 from typing import Literal
 from uuid import UUID
 
@@ -23,6 +23,18 @@ class UpdateEntry(BaseModel):
     archived: bool | None = None
 
 
+class CompetitionSummary(BaseModel):
+    id: int
+    title: str
+    registration_deadline_on: date | None = None
+    registration_deadline_at: datetime | None = None
+    event_starts_on: date | None = None
+    event_starts_at: datetime | None = None
+    event_ends_on: date | None = None
+    event_ends_at: datetime | None = None
+    organizer_names: list[str] = Field(default_factory=list)
+
+
 class EntryResponse(BaseModel):
     id: UUID
     competition_id: int | None
@@ -32,6 +44,7 @@ class EntryResponse(BaseModel):
     archived_at: datetime | None
     created_at: datetime
     updated_at: datetime
+    competition: CompetitionSummary | None = None
 
 
 class EntryPage(BaseModel):

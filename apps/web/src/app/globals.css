@@ -22,6 +22,22 @@
 .change-comparison th, .change-comparison td { text-align: left; vertical-align: top; overflow-wrap: anywhere; padding: 12px; border-bottom: 1px solid var(--line); }
 .change-workspace [role=alert] { border-left: 3px solid #954321; padding: 12px; }
 .lifecycle-status { font-weight: 600; padding: 8px 0; }
+.pipeline-page { max-width: 940px; }
+.pipeline-intro { max-width: 650px; color: var(--muted); line-height: 1.65; }
+.pipeline-filter { margin: 28px 0; }
+.pipeline-list { border-top: 1px solid var(--line); }
+.pipeline-entry { width: 100%; min-width: 0; padding: 7px 0; }
+.pipeline-entry h2 { margin: 0 0 10px; font-size: clamp(20px, 3vw, 26px); line-height: 1.2; }
+.pipeline-entry h2 a { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 4px; }
+.pipeline-entry p { margin: 6px 0; color: var(--muted); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.pipeline-entry .pipeline-status { margin-top: 14px; color: var(--ink); font-weight: 600; }
+.pipeline-page .competition-pagination button { min-height: 40px; justify-self: start; padding: 0 14px; border: 1px solid var(--line); background: transparent; color: var(--ink); cursor: pointer; }
+.pipeline-page .competition-pagination button:last-child { justify-self: end; }
+.pipeline-page .competition-pagination button:disabled { cursor: not-allowed; opacity: .5; }
+.pipeline-page .competition-pagination span { text-align: center; }
+.pipeline-page .state-panel { margin-top: 28px; }
+.pipeline-page .state-panel h2 { margin: 0 0 10px; }
+.pipeline-page .state-panel p { color: var(--muted); line-height: 1.6; }
 @media (max-width: 600px) { .change-workspace form { padding: 12px; } }
 
 :root {

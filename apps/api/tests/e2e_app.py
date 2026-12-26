@@ -6,7 +6,7 @@ Only email transport is replaced; authentication, cookies and all lifecycle rout
 
 import os
 import secrets
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 
 import dotenv
 from fastapi import Header, HTTPException
@@ -35,7 +35,15 @@ def create_app():
     from app.auth.router import get_email_provider_factory
     from app.competition_mutations import canonical_write, write_canonical_fields
     from app.main import app
-    from app.models import Category, Competition, CompetitionCategory, OrganizerSubmission
+    from app.models import (
+        Category,
+        Competition,
+        CompetitionCategory,
+        CompetitionOrganizer,
+        Organizer,
+        OrganizerSubmission,
+        ParticipationRecord,
+    )
 
     with Session(engine) as db, db.begin():
         owner = User(email="owner@example.test", is_active=True)
@@ -108,6 +116,89 @@ def create_app():
     def fixture(x_e2e_key: str = Header(default="")):
         authorize(x_e2e_key)
         return {"competition_id": cid}
+
+    @app.post("/__e2e/pipeline-fixture")
+    def pipeline_fixture(x_e2e_key: str = Header(default="")):
+        authorize(x_e2e_key)
+        statuses = (
+            "considering",
+            "preparing",
+            "registered",
+            "participating",
+            "completed",
+            "not_pursuing",
+        )
+        now = datetime.now(UTC)
+        with Session(engine) as db, db.begin():
+            owner_id = db.scalar(select(User.id).where(User.email == "owner@example.test"))
+            public_competitions = [
+                Competition(
+                    title=f"Pipeline Browser Competition {index:02}",
+                    is_published=True,
+                    publication_state="published",
+                    registration_deadline_on=date(2027, 3, 4),
+                    event_starts_on=date(2027, 3, 10),
+                    event_ends_on=date(2027, 3, 12),
+                )
+                for index in range(1, 23)
+            ]
+            db.add_all(public_competitions)
+            db.flush()
+            organizer = Organizer(name="Pipeline Browser Organizer")
+            db.add(organizer)
+            db.flush()
+            db.add_all(
+                [
+                    CompetitionOrganizer(competition_id=item.id, organizer_id=organizer.id)
+                    for item in public_competitions
+                ]
+            )
+            db.add_all(
+                [
+                    ParticipationRecord(
+                        user_id=owner_id,
+                        competition_id=item.id,
+                        status=statuses[(index - 1) % len(statuses)],
+                        revision=0,
+                        created_at=now + timedelta(seconds=index),
+                        updated_at=now + timedelta(seconds=index),
+                    )
+                    for index, item in enumerate(public_competitions, start=1)
+                ]
+            )
+
+            unpublished = Competition(
+                title="Pipeline Browser Unpublished",
+                is_published=False,
+                publication_state="unpublished",
+            )
+            duplicate = Competition(
+                title="Pipeline Browser Redirected",
+                is_published=True,
+                publication_state="published",
+                duplicate_of_id=public_competitions[0].id,
+            )
+            orphan = Competition(
+                title="Pipeline Browser Deleted", is_published=True, publication_state="published"
+            )
+            db.add_all([unpublished, duplicate, orphan])
+            db.flush()
+            db.add_all(
+                [
+                    ParticipationRecord(
+                        user_id=owner_id,
+                        competition_id=competition.id,
+                        status="considering",
+                        revision=0,
+                        created_at=now + timedelta(seconds=30 + index),
+                        updated_at=now + timedelta(seconds=30 + index),
+                    )
+                    for index, competition in enumerate([unpublished, duplicate, orphan])
+                ]
+            )
+            db.flush()
+            db.delete(orphan)
+        return {"public_entries": len(public_competitions), "unavailable_entries": 3}
 
     @app.post("/__e2e/advance-revision")
     def advance(x_e2e_key: str = Header(default="")):

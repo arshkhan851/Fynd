@@ -12,6 +12,7 @@ export function SiteHeader() {
         <nav aria-label="Main navigation" className="site-nav">
           <Link href="/#competitions">Competitions</Link>
           <Link href="/saved-opportunities">Saved Opportunities</Link>
+          <Link href="/pipeline">My Pipeline</Link>
           <Link href="/submit">Submit an event</Link>
           <Link href="/submissions/changes">Manage listings</Link>
         </nav>
