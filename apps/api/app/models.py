@@ -663,6 +663,8 @@ class CompetitionSource(Base):
     discovered_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+    # When an authorized discovery listing last observed this competition; not a reachability check.
+    last_observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     check_status: Mapped[str] = mapped_column(

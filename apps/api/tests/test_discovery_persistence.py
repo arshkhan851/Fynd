@@ -11,7 +11,7 @@ from integration_database_guard import (
     finish_persistence_worker,
     guard_isolated_postgres_integration_tests,
 )
-from sqlalchemy import delete, exists, func, select, text
+from sqlalchemy import delete, event, exists, func, inspect, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -580,14 +580,12 @@ def test_extraction_persistence_keeps_field_scope_filtering(db_session, monkeypa
 
 def test_repeat_source_urls_are_idempotent(db_session):
     url = "https://events.example.test/2027/event"
+    candidate = DiscoveryCandidate(
+        "Event", f"{url}?utm_source=one", "Example Events", external_id="kaggle-event-1"
+    )
     summary = persist_candidates(
         db_session,
-        [
-            DiscoveryCandidate(
-                "Event", f"{url}?utm_source=one", "Example Events", external_id="kaggle-event-1"
-            ),
-            DiscoveryCandidate("Event duplicate", url, "Example Events"),
-        ],
+        [candidate, candidate],
         {"example.test"},
     )
 
@@ -635,6 +633,637 @@ def test_repeat_source_urls_are_idempotent(db_session):
     assert source.registry_source_id == "synthetic-test-source:Example Events"
     assert evidence.competition_id == source.competition_id
     assert evidence.source_id == source.id
+    assert (
+        db_session.scalar(
+            select(func.count())
+            .select_from(FieldEvidence)
+            .where(FieldEvidence.source_id == source.id)
+        )
+        == 1
+    )
+    assert source.last_observed_at is not None
+    assert source.last_checked_at is None
+    assert source.check_status == "unchecked"
+    assert source.content_hash is None
+
+
+def test_existing_source_appends_changed_observation_and_preserves_reviewed_evidence(db_session):
+    url = "https://events.example.test/2027/refresh"
+    original = DiscoveryCandidate(
+        "Refresh event",
+        url,
+        "Refresh Events",
+        description=TextObservation("Old description", "old"),
+    )
+    assert persist_candidates(db_session, [original], {"example.test"}).discovered == 1
+    source = db_session.scalar(
+        select(CompetitionSource).where(CompetitionSource.normalized_url == url)
+    )
+    competition = db_session.get(Competition, source.competition_id)
+    evidence = db_session.scalars(
+        select(FieldEvidence).where(FieldEvidence.source_id == source.id).order_by(FieldEvidence.id)
+    ).all()
+    evidence[0].review_state = "selected"
+    evidence[1].review_state = "rejected"
+    db_session.flush()
+    original_timestamp = source.last_observed_at
+    original_revision = competition.revision
+
+    changed = DiscoveryCandidate(
+        "Refresh event",
+        url,
+        "Refresh Events",
+        description=TextObservation("New description", "new"),
+    )
+    summary = persist_candidates(db_session, [changed], {"example.test"})
+    rows = db_session.scalars(
+        select(FieldEvidence).where(FieldEvidence.source_id == source.id).order_by(FieldEvidence.id)
+    ).all()
+
+    assert summary.existing == 1 and summary.failed == 0
+    assert [(row.observed_value, row.review_state) for row in rows[:2]] == [
+        ({"title": "Refresh event"}, "selected"),
+        ({"description": "Old description"}, "rejected"),
+    ]
+    assert (rows[2].observed_value, rows[2].review_state, rows[2].evidence_excerpt) == (
+        {"description": "New description"},
+        "candidate",
+        "new",
+    )
+    assert source.last_observed_at >= original_timestamp
+    assert source.last_checked_at is None
+    assert source.check_status == "unchecked"
+    assert source.content_hash is None
+    assert competition.revision == original_revision
+    assert competition.title is None and competition.is_published is False
+
+
+def test_existing_source_ignores_excerpt_only_change(db_session):
+    url = "https://events.example.test/2027/excerpt-refresh"
+    first = DiscoveryCandidate(
+        "Same event", url, "Excerpt Events", description=TextObservation("Same", "first quote")
+    )
+    second = DiscoveryCandidate(
+        "Same event", url, "Excerpt Events", description=TextObservation("Same", "different quote")
+    )
+    persist_candidates(db_session, [first], {"example.test"})
+    source = db_session.scalar(
+        select(CompetitionSource).where(CompetitionSource.normalized_url == url)
+    )
+
+    result = persist_candidates(db_session, [second], {"example.test"})
+
+    assert result.existing == 1 and result.failed == 0
+    assert (
+        db_session.scalar(
+            select(func.count())
+            .select_from(FieldEvidence)
+            .where(FieldEvidence.source_id == source.id)
+        )
+        == 2
+    )
+    description = db_session.scalar(
+        select(FieldEvidence).where(
+            FieldEvidence.source_id == source.id, FieldEvidence.field_name == "description"
+        )
+    )
+    assert description.evidence_excerpt == "first quote"
+
+
+def test_existing_source_does_not_refresh_when_only_unauthorized_fields_are_observed(
+    db_session, monkeypatch
+):
+    url = "https://events.example.test/2027/field-scope"
+    candidate = DiscoveryCandidate("Scoped event", url, "Scope Events")
+    persist_candidates(db_session, [candidate], {"example.test"})
+    source = db_session.scalar(
+        select(CompetitionSource).where(CompetitionSource.normalized_url == url)
+    )
+    original_observed = source.last_observed_at
+    monkeypatch.setattr(
+        persistence,
+        "authorize_source_operation",
+        lambda source_id, operation: SimpleNamespace(
+            id=source_id,
+            publisher_name="Scope Events",
+            source_kind="aggregator",
+            access={"allowed_hosts": ["example.test"]},
+            use={"fields": ["title"]},
+        ),
+    )
+    refreshed = DiscoveryCandidate(
+        "Scoped event", url, "Scope Events", description=TextObservation("Not allowed")
+    )
+    result = persist_candidates(db_session, [refreshed], {"example.test"})
+    assert result.existing == 1 and result.failed == 0
+    assert source.last_observed_at >= original_observed
+    assert (
+        db_session.scalar(
+            select(func.count())
+            .select_from(FieldEvidence)
+            .where(FieldEvidence.source_id == source.id, FieldEvidence.field_name == "description")
+        )
+        == 0
+    )
+
+
+def test_existing_source_evidence_constraint_failure_rolls_back_refresh_timestamp(
+    db_session, monkeypatch
+):
+    source_url = f"https://events.example.test/2027/refresh-rollback-{uuid4().hex}"
+    candidate = DiscoveryCandidate("Rollback refresh", source_url, "Rollback Events")
+    assert persist_candidates(db_session, [candidate], {"example.test"}).discovered == 1
+    source = db_session.scalar(
+        select(CompetitionSource).where(CompetitionSource.normalized_url == source_url)
+    )
+    old_timestamp = datetime(2021, 1, 2, 3, 4, 5, tzinfo=UTC)
+    source.last_observed_at = old_timestamp
+    db_session.flush()
+    original_evidence_count = db_session.scalar(
+        select(func.count()).select_from(FieldEvidence).where(FieldEvidence.source_id == source.id)
+    )
+
+    # PostgreSQL's field-name CHECK constraint rejects this actual evidence INSERT
+    # after the refresh has assigned last_observed_at inside its savepoint.
+    monkeypatch.setattr(
+        persistence,
+        "_candidate_evidence_specs",
+        lambda _candidate, _permitted_fields: (
+            [("not_a_competition_field", {"not_a_competition_field": "value"}, None)],
+            (),
+        ),
+    )
+    executed_refresh_sql = []
+    refresh_connection = db_session.connection()
+
+    def record_completed_source_update(
+        connection, _cursor, statement, _parameters, _context, _executemany
+    ):
+        if connection is not refresh_connection:
+            return
+        normalized_statement = " ".join(statement.lower().split())
+        if (
+            normalized_statement.startswith("update ")
+            and "competition_sources" in normalized_statement
+        ):
+            executed_refresh_sql.append("competition_source_update")
+
+    def record_evidence_insert_attempt(
+        connection, _cursor, statement, _parameters, _context, _executemany
+    ):
+        if connection is not refresh_connection:
+            return
+        normalized_statement = " ".join(statement.lower().split())
+        if (
+            normalized_statement.startswith("insert into ")
+            and "field_evidence" in normalized_statement
+        ):
+            executed_refresh_sql.append("field_evidence_insert")
+
+    event.listen(engine, "after_cursor_execute", record_completed_source_update)
+    event.listen(engine, "before_cursor_execute", record_evidence_insert_attempt)
+    try:
+        result = persist_candidates(db_session, [candidate], {"example.test"})
+    finally:
+        event.remove(engine, "after_cursor_execute", record_completed_source_update)
+        event.remove(engine, "before_cursor_execute", record_evidence_insert_attempt)
+
+    assert (result.failed, result.existing, result.discovered) == (1, 0, 0)
+    assert executed_refresh_sql == ["competition_source_update", "field_evidence_insert"]
+    db_session.refresh(source)
+    assert source.last_observed_at == old_timestamp
+    assert (
+        db_session.scalar(
+            select(func.count())
+            .select_from(FieldEvidence)
+            .where(FieldEvidence.source_id == source.id)
+        )
+        == original_evidence_count
+    )
+    # The failed candidate savepoint must leave the surrounding session usable.
+    assert db_session.scalar(select(func.count()).select_from(Competition)) >= 1
+
+
+def test_concurrent_same_url_refreshes_retain_distinct_observations_once(monkeypatch):
+    source_url = f"https://events.example.test/2027/concurrent-refresh-{uuid4().hex}"
+    publisher_name = f"Concurrent refresh {uuid4().hex}"
+    first_candidate = DiscoveryCandidate(
+        "Concurrent refresh event",
+        source_url,
+        publisher_name,
+        description=TextObservation("First observation", "first excerpt"),
+    )
+    second_candidate = DiscoveryCandidate(
+        "Concurrent refresh event",
+        source_url,
+        publisher_name,
+        description=TextObservation("Second observation", "second excerpt"),
+    )
+    second_backend_ready = Event()
+    second_lock_acquired = Event()
+    capture_second_backend = Event()
+    second_backend_pid = []
+    original_acquire_lock = persistence._acquire_source_url_lock
+
+    def observe_lock_attempt(session, normalized_url):
+        is_second_attempt = capture_second_backend.is_set() and normalized_url == source_url
+        if is_second_attempt:
+            second_backend_pid.append(
+                session.connection().exec_driver_sql("SELECT pg_backend_pid()").scalar_one()
+            )
+            second_backend_ready.set()
+        original_acquire_lock(session, normalized_url)
+        if is_second_attempt:
+            second_lock_acquired.set()
+
+    monkeypatch.setattr(persistence, "_acquire_source_url_lock", observe_lock_attempt)
+    caller_session = SessionLocal()
+    caller_transaction = caller_session.begin()
+    executor = ThreadPoolExecutor(max_workers=1)
+    worker_future = None
+    try:
+        first_result = persist_candidates(caller_session, [first_candidate], {"example.test"})
+        assert (first_result.discovered, first_result.failed) == (1, 0)
+        first_observed_at = caller_session.scalar(
+            select(CompetitionSource.last_observed_at).where(
+                CompetitionSource.normalized_url == source_url
+            )
+        )
+
+        def refresh_with_second_observation():
+            with SessionLocal() as worker_session:
+                worker_session.execute(text("SET LOCAL lock_timeout = '10s'"))
+                result = persist_candidates(
+                    worker_session,
+                    [second_candidate],
+                    {"example.test"},
+                )
+                worker_session.commit()
+                return result
+
+        capture_second_backend.set()
+        worker_future = executor.submit(refresh_with_second_observation)
+        assert second_backend_ready.wait(timeout=10)
+
+        wait_deadline = monotonic() + 10
+        observed_advisory_wait = False
+        while monotonic() < wait_deadline:
+            with engine.connect() as observer_connection:
+                wait_state = observer_connection.execute(
+                    text(
+                        "SELECT wait_event_type, wait_event "
+                        "FROM pg_stat_activity WHERE pid = :backend_pid"
+                    ),
+                    {"backend_pid": second_backend_pid[0]},
+                ).one_or_none()
+            if wait_state == ("Lock", "advisory"):
+                observed_advisory_wait = True
+                break
+            if second_lock_acquired.is_set() or worker_future.done():
+                break
+            sleep(0.05)
+        assert observed_advisory_wait, "refresh backend did not wait on the URL advisory lock"
+
+        caller_transaction.commit()
+        second_result = worker_future.result(timeout=12)
+        assert second_lock_acquired.is_set()
+        assert (second_result.existing, second_result.failed, second_result.discovered) == (
+            1,
+            0,
+            0,
+        )
+        with SessionLocal() as verification_session:
+            source = verification_session.scalar(
+                select(CompetitionSource).where(CompetitionSource.normalized_url == source_url)
+            )
+            observations = verification_session.scalars(
+                select(FieldEvidence)
+                .where(FieldEvidence.source_id == source.id)
+                .order_by(FieldEvidence.id)
+            ).all()
+        assert source is not None and source.last_observed_at is not None
+        assert source.last_observed_at >= first_observed_at
+        assert [row.observed_value for row in observations].count(
+            {"description": "First observation"}
+        ) == 1
+        assert [row.observed_value for row in observations].count(
+            {"description": "Second observation"}
+        ) == 1
+        assert [row.observed_value for row in observations].count(
+            {"title": "Concurrent refresh event"}
+        ) == 1
+        assert all(row.review_state == "candidate" for row in observations)
+    finally:
+        if caller_transaction.is_active:
+            caller_transaction.rollback()
+        caller_session.close()
+        finish_persistence_worker(executor, worker_future)
+        with SessionLocal.begin() as cleanup_session:
+            matching_competitions = select(CompetitionSource.competition_id).where(
+                CompetitionSource.normalized_url == source_url
+            )
+            cleanup_session.execute(
+                delete(Competition).where(Competition.id.in_(matching_competitions))
+            )
+            publisher_has_sources = exists(
+                select(CompetitionSource.id).where(
+                    CompetitionSource.publisher_id == SourcePublisher.id
+                )
+            )
+            cleanup_session.execute(
+                delete(SourcePublisher).where(
+                    SourcePublisher.name == publisher_name,
+                    ~publisher_has_sources,
+                )
+            )
+
+
+def test_existing_source_preserves_superseded_evidence_and_appends_changed_value(db_session):
+    source_url = f"https://events.example.test/2027/superseded-refresh-{uuid4().hex}"
+    first = DiscoveryCandidate(
+        "Superseded event",
+        source_url,
+        "Superseded Events",
+        description=TextObservation("Old description", "old excerpt"),
+    )
+    assert persist_candidates(db_session, [first], {"example.test"}).discovered == 1
+    source = db_session.scalar(
+        select(CompetitionSource).where(CompetitionSource.normalized_url == source_url)
+    )
+    superseded = db_session.scalar(
+        select(FieldEvidence).where(
+            FieldEvidence.source_id == source.id,
+            FieldEvidence.field_name == "description",
+        )
+    )
+    superseded.review_state = "superseded"
+    db_session.flush()
+    before = (
+        superseded.id,
+        superseded.competition_id,
+        superseded.source_id,
+        superseded.observed_value,
+        superseded.evidence_excerpt,
+        superseded.review_state,
+        superseded.confidence,
+        superseded.observed_at,
+    )
+
+    same_value = DiscoveryCandidate(
+        "Superseded event",
+        source_url,
+        "Superseded Events",
+        description=TextObservation("Old description", "different excerpt"),
+    )
+    changed_value = DiscoveryCandidate(
+        "Superseded event",
+        source_url,
+        "Superseded Events",
+        description=TextObservation("New description", "new excerpt"),
+    )
+    persist_candidates(db_session, [same_value], {"example.test"})
+    persist_candidates(db_session, [changed_value], {"example.test"})
+
+    db_session.refresh(superseded)
+    after = (
+        superseded.id,
+        superseded.competition_id,
+        superseded.source_id,
+        superseded.observed_value,
+        superseded.evidence_excerpt,
+        superseded.review_state,
+        superseded.confidence,
+        superseded.observed_at,
+    )
+    assert after == before
+    new_row = db_session.scalar(
+        select(FieldEvidence).where(
+            FieldEvidence.source_id == source.id,
+            FieldEvidence.field_name == "description",
+            FieldEvidence.observed_value == {"description": "New description"},
+        )
+    )
+    assert new_row is not None
+    assert new_row.review_state == "candidate"
+    assert new_row.evidence_excerpt == "new excerpt"
+    assert (
+        db_session.scalar(
+            select(func.count())
+            .select_from(FieldEvidence)
+            .where(
+                FieldEvidence.source_id == source.id,
+                FieldEvidence.field_name == "description",
+                FieldEvidence.observed_value == {"description": "Old description"},
+            )
+        )
+        == 1
+    )
+
+
+def test_legacy_null_registry_source_identity_is_not_backfilled_on_refresh(db_session):
+    source_url = f"https://events.example.test/2027/legacy-null-{uuid4().hex}"
+    _, source = _add_existing_source(db_session, source_url, None)
+    original_timestamp = datetime(2022, 2, 3, 4, 5, 6, tzinfo=UTC)
+    source.last_observed_at = original_timestamp
+    db_session.flush()
+
+    result = persist_candidates(
+        db_session,
+        [
+            DiscoveryCandidate(
+                "Legacy observed event",
+                source_url,
+                "Example Events",
+                description=TextObservation("New legacy observation"),
+            )
+        ],
+        {"example.test"},
+    )
+
+    assert (result.existing, result.failed, result.discovered) == (1, 0, 0)
+    db_session.refresh(source)
+    assert source.registry_source_id is None
+    assert source.last_observed_at >= original_timestamp
+    assert (
+        db_session.scalar(
+            select(func.count())
+            .select_from(FieldEvidence)
+            .where(
+                FieldEvidence.source_id == source.id,
+                FieldEvidence.observed_value == {"description": "New legacy observation"},
+            )
+        )
+        == 1
+    )
+
+
+def test_multiple_normalized_url_matches_are_not_arbitrarily_refreshed(db_session):
+    source_url = f"https://events.example.test/2027/multiple-matches-{uuid4().hex}"
+    trusted_id = "synthetic-test-source:Example Events"
+    first_competition, first_source = _add_existing_source(db_session, source_url, trusted_id)
+    second_competition, second_source = _add_existing_source(db_session, source_url, trusted_id)
+    first_timestamp = datetime(2023, 3, 4, 5, 6, 7, tzinfo=UTC)
+    second_timestamp = datetime(2024, 4, 5, 6, 7, 8, tzinfo=UTC)
+    first_source.last_observed_at = first_timestamp
+    second_source.last_observed_at = second_timestamp
+    for competition, source, value in (
+        (first_competition, first_source, "First record"),
+        (second_competition, second_source, "Second record"),
+    ):
+        db_session.add(
+            FieldEvidence(
+                competition_id=competition.id,
+                source_id=source.id,
+                field_name="description",
+                field_key="",
+                observed_value={"description": value},
+                evidence_excerpt=value,
+                review_state="candidate",
+            )
+        )
+    db_session.flush()
+    evidence_column_names = tuple(
+        attribute.key for attribute in inspect(FieldEvidence).column_attrs
+    )
+    matching_source_ids = (first_source.id, second_source.id)
+    before_evidence = db_session.scalars(
+        select(FieldEvidence)
+        .where(FieldEvidence.source_id.in_(matching_source_ids))
+        .order_by(FieldEvidence.id)
+    ).all()
+    before_evidence_snapshot = tuple(
+        (row.id, tuple(getattr(row, column_name) for column_name in evidence_column_names))
+        for row in before_evidence
+    )
+
+    result = persist_candidates(
+        db_session,
+        [
+            DiscoveryCandidate(
+                "Incoming event",
+                source_url,
+                "Example Events",
+                description=TextObservation("Incoming observation"),
+            )
+        ],
+        {"example.test"},
+    )
+
+    assert (result.existing, result.failed, result.discovered) == (1, 0, 0)
+    db_session.refresh(first_source)
+    db_session.refresh(second_source)
+    assert first_source.last_observed_at == first_timestamp
+    assert second_source.last_observed_at == second_timestamp
+    db_session.expire_all()
+    after_evidence = db_session.scalars(
+        select(FieldEvidence)
+        .where(FieldEvidence.source_id.in_(matching_source_ids))
+        .order_by(FieldEvidence.id)
+    ).all()
+    after_evidence_snapshot = tuple(
+        (row.id, tuple(getattr(row, column_name) for column_name in evidence_column_names))
+        for row in after_evidence
+    )
+    assert after_evidence_snapshot == before_evidence_snapshot
+
+
+def test_refresh_preserves_published_canonical_and_redirected_competition_state(db_session):
+    source_url = f"https://events.example.test/2027/published-redirect-{uuid4().hex}"
+    canonical = Competition(
+        title="Published canonical title",
+        description="Canonical description",
+        publication_state="published",
+        is_published=True,
+        revision=12,
+    )
+    redirected = Competition(
+        title="Existing redirected title",
+        description="Existing redirected description",
+        publication_state="unpublished",
+        is_published=False,
+        revision=7,
+    )
+    db_session.add_all([canonical, redirected])
+    db_session.flush()
+    redirected.duplicate_of_id = canonical.id
+    source = CompetitionSource(
+        competition_id=redirected.id,
+        source_kind="aggregator",
+        source_url=source_url,
+        normalized_url=source_url,
+        registry_source_id="synthetic-test-source:Redirect Events",
+        last_observed_at=datetime(2024, 5, 6, 7, 8, 9, tzinfo=UTC),
+        check_status="stale",
+        content_hash="preserve-this-hash",
+    )
+    db_session.add(source)
+    db_session.flush()
+    competition_column_names = tuple(
+        attribute.key for attribute in inspect(Competition).column_attrs
+    )
+    competition_ids = (canonical.id, redirected.id)
+    original_competitions = db_session.scalars(
+        select(Competition).where(Competition.id.in_(competition_ids)).order_by(Competition.id)
+    ).all()
+    original_competition_snapshot = {
+        competition.id: tuple(
+            getattr(competition, column_name) for column_name in competition_column_names
+        )
+        for competition in original_competitions
+    }
+    original_source_state = (
+        source.last_checked_at,
+        source.check_status,
+        source.content_hash,
+    )
+
+    result = persist_candidates(
+        db_session,
+        [
+            DiscoveryCandidate(
+                "Incoming title",
+                source_url,
+                "Redirect Events",
+                description=TextObservation("Updated source description"),
+            )
+        ],
+        {"example.test"},
+    )
+
+    assert (result.existing, result.failed, result.discovered) == (1, 0, 0)
+    db_session.refresh(source)
+    assert source.last_observed_at is not None
+    assert (
+        source.last_checked_at,
+        source.check_status,
+        source.content_hash,
+    ) == original_source_state
+    db_session.expire_all()
+    refreshed_competitions = db_session.scalars(
+        select(Competition).where(Competition.id.in_(competition_ids)).order_by(Competition.id)
+    ).all()
+    refreshed_competition_snapshot = {
+        competition.id: tuple(
+            getattr(competition, column_name) for column_name in competition_column_names
+        )
+        for competition in refreshed_competitions
+    }
+    assert refreshed_competition_snapshot == original_competition_snapshot
+    assert canonical.publication_state == "published"
+    assert canonical.is_published is True
+    assert canonical.duplicate_of_id is None
+    assert canonical.revision == 12
+    assert redirected.publication_state == "unpublished"
+    assert redirected.is_published is False
+    assert redirected.duplicate_of_id == canonical.id
+    assert redirected.revision == 7
+    evidence = db_session.scalar(
+        select(FieldEvidence).where(
+            FieldEvidence.source_id == source.id,
+            FieldEvidence.observed_value == {"description": "Updated source description"},
+        )
+    )
+    assert evidence is not None and evidence.review_state == "candidate"
 
 
 def test_manual_import_creates_unpublished_competition(db_session):

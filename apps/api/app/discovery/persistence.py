@@ -115,6 +115,40 @@ def _candidate_evidence_specs(
     return specs, tuple(skipped_fields)
 
 
+def _refresh_existing_source(
+    session: Session,
+    source: CompetitionSource,
+    evidence_specs: list[tuple[str, dict, str | None]],
+) -> None:
+    """Append new observations without changing canonical or reviewed data."""
+    for field_name, observed_value, evidence_excerpt in evidence_specs:
+        exists = session.scalar(
+            select(FieldEvidence.id)
+            .where(
+                FieldEvidence.source_id == source.id,
+                FieldEvidence.field_name == field_name,
+                FieldEvidence.field_key == "",
+                FieldEvidence.observed_value == observed_value,
+            )
+            .limit(1)
+        )
+        if exists is None:
+            session.add(
+                FieldEvidence(
+                    competition_id=source.competition_id,
+                    source_id=source.id,
+                    field_name=field_name,
+                    field_key="",
+                    observed_value=observed_value,
+                    evidence_excerpt=evidence_excerpt,
+                    review_state="candidate",
+                )
+            )
+    # This records discovery observation only. It is not a reachability check.
+    source.last_observed_at = func.now()
+    session.flush()
+
+
 def persist_candidates(
     session: Session,
     candidates: Iterable[DiscoveryCandidate],
@@ -206,9 +240,11 @@ def persist_candidates(
                     ).all()
                     if existing_sources:
                         for existing_source in existing_sources:
-                            _validate_existing_source_identity(
-                                existing_source, registry_source_id
-                            )
+                            _validate_existing_source_identity(existing_source, registry_source_id)
+                        if len(existing_sources) == 1:
+                            _refresh_existing_source(session, existing_sources[0], evidence_specs)
+                            skipped += len(candidate_skipped_fields)
+                            skipped_fields.update(candidate_skipped_fields)
                         existing += 1
                         continue
 
@@ -238,6 +274,7 @@ def persist_candidates(
                         source_url=candidate.source_url,
                         normalized_url=normalized,
                         registry_source_id=registry_source_id,
+                        last_observed_at=func.now(),
                     )
                     session.add(source)
                     session.flush()
