@@ -36,17 +36,34 @@ QA_MODULES = (
     "tests/test_discovery_persistence_authorization.py",
 )
 PIPELINE_MODULE = "tests/test_pipeline_postgres.py"
+COORDINATION_MODULE = "tests/test_competition_coordination_postgres.py"
+REVIEW_MODULES = (
+    "tests/test_review.py",
+    "tests/test_review_service_stage3.py",
+    "tests/test_submission_approval.py",
+)
+CHANGE_CONCURRENCY_MODULE = "tests/test_competition_change_concurrency.py"
+ALLOWED_TEST_MODULES = (
+    *QA_MODULES,
+    PIPELINE_MODULE,
+    COORDINATION_MODULE,
+    *REVIEW_MODULES,
+    CHANGE_CONCURRENCY_MODULE,
+)
 SUITES = {
     "persistence": (MODULE,),
     "phase3f": QA_MODULES,
     "browser": (),
     "pipeline": (PIPELINE_MODULE,),
+    "coordination": (COORDINATION_MODULE,),
+    "review": REVIEW_MODULES,
+    "changes": (CHANGE_CONCURRENCY_MODULE,),
 }
 
 
 def report_test_results(module, output):
     """Emit fixed outcomes only, never assertion bodies or parameter values."""
-    if module not in (*QA_MODULES, PIPELINE_MODULE):
+    if module not in ALLOWED_TEST_MODULES:
         return
     for line in output.splitlines():
         match = re.fullmatch(
@@ -653,7 +670,7 @@ def _run_contained_command(args, *, env, cwd, timeout):
     _verified_process_exit()
     if process.__dict__.get("output_state", "complete") != "complete":
         raise OutputDrainError("Child output incomplete; command success cannot be established")
-    if "pytest" in args and args[-1] in QA_MODULES:
+    if "pytest" in args and args[-1] in (*QA_MODULES, *REVIEW_MODULES, CHANGE_CONCURRENCY_MODULE):
         report_test_results(args[-1], stdout)
     if process.returncode:
         if _is_runtime_verifier_command(args):
@@ -1162,6 +1179,8 @@ class VerificationRun:
                 "FYND_MIGRATION_EXPECTED_USER": "fynd_test_user",
                 "FYND_MIGRATION_EXPECTED_SERVER_ADDR": address,
                 "FYND_MIGRATION_EXPECTED_SERVER_PORT": "5432",
+                "FYND_TEST_DATABASE_URL": self.env["DATABASE_URL"],
+                "FYND_TEST_PG_SERVER_PORT": "5432",
             }
         )
 
@@ -1193,7 +1212,7 @@ class VerificationRun:
             self.test_module(module)
 
     def test_module(self, module):
-        if module not in (*QA_MODULES, PIPELINE_MODULE):
+        if module not in ALLOWED_TEST_MODULES:
             raise VerificationError("Unexpected test module")
         output = self.call(
             [sys.executable, "-B", "-m", "pytest", "-v", "-ra", "-p", "no:cacheprovider", module],

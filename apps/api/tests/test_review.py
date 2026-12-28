@@ -8,11 +8,11 @@ from integration_database_guard import guard_isolated_postgres_integration_tests
 from sqlalchemy import event as sqlalchemy_event
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
-from sqlalchemy.orm import Session
 
 guard_isolated_postgres_integration_tests()
 
 from app.auth.models import User  # noqa: E402
+from app.competition_coordination import begin_connection  # noqa: E402
 from app.competition_mutations import canonical_write  # noqa: E402
 from app.database import engine  # noqa: E402
 from app.evidence_vocabulary import REVIEW_SUPPORTED_EVIDENCE_FIELDS  # noqa: E402
@@ -76,8 +76,8 @@ def review_database_available():
 @pytest.fixture
 def db_session(review_database_available, monkeypatch):
     connection = engine.connect()
-    transaction = connection.begin()
-    session = Session(bind=connection)
+    handle = begin_connection(connection)
+    session = handle.session()
     reviewer = User(email=f"reviewer-{uuid4().hex}@example.test")
     session.add(reviewer)
     session.flush()
@@ -94,7 +94,7 @@ def db_session(review_database_available, monkeypatch):
         yield session
     finally:
         session.close()
-        transaction.rollback()
+        handle.rollback()
         connection.close()
 
 

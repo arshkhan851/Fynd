@@ -16,6 +16,11 @@ from sqlalchemy.orm import Session
 
 from app.auth.email_address import normalize_email
 from app.auth.models import User
+from app.competition_coordination import (
+    CoordinationError,
+    enroll_session,
+    require_coordination,
+)
 from app.competition_mutations import (
     CanonicalMutationError,
     add_organizer_link,
@@ -727,6 +732,11 @@ def approve_submission(
     guard_canonical_entry(db)
     if not commit and not db.in_transaction():
         raise SubmissionStateConflictError("caller-managed approval requires an active transaction")
+    owns_transaction = commit and not db.in_transaction()
+    if owns_transaction:
+        enroll_session(db)
+    else:
+        require_coordination(db)
     try:
         with db.begin_nested(), ExitStack() as writes:
             persisted_reviewer = _admin_reviewer(db, reviewer)
@@ -833,6 +843,10 @@ def approve_submission(
         if commit:
             db.commit()
         return submission, competition
+    except CoordinationError:
+        if owns_transaction and db.in_transaction():
+            db.rollback()
+        raise
     except CanonicalMutationError as exc:
         if commit:
             db.rollback()

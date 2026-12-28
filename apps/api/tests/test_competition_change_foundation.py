@@ -149,6 +149,7 @@ def write_setup(monkeypatch):
     savepoint = session.begin_nested.return_value.__enter__.return_value
     session.get_nested_transaction.return_value = savepoint
     monkeypatch.setattr(writes, "object_session", lambda value: session)
+    monkeypatch.setattr(writes, "require_coordination", lambda *a: None)
     return session, competition
 
 
@@ -328,6 +329,7 @@ def test_real_evidence_acceptance_locks_competition_first_and_increments_once(
         "app.review.service.authorize_source_operation",
         lambda *a: SimpleNamespace(access={"allowed_hosts": ["example.org"]}),
     )
+    monkeypatch.setattr("app.review.service.require_coordination", lambda *a: None)
     assert accept_evidence(session, 3, reviewer=reviewer, expected_revision=4) is evidence
     assert competition.title == "Reviewed title"
     assert competition.revision == 5
@@ -340,9 +342,10 @@ def test_real_evidence_acceptance_locks_competition_first_and_increments_once(
     assert "FROM field_evidence" in statements[1]
 
 
-def test_submission_helper_requires_competition_context_before_submission_lock():
+def test_submission_helper_requires_competition_context_before_submission_lock(monkeypatch):
     from app.review.service import accept_submission_evidence
 
+    monkeypatch.setattr("app.review.service.require_coordination", lambda *a: None)
     session = MagicMock(spec=Session)
     session.in_transaction.return_value = True
     with pytest.raises(writes.CanonicalMutationError, match="locked before"):
@@ -358,13 +361,14 @@ def test_submission_helper_requires_competition_context_before_submission_lock()
     session.scalar.assert_not_called()
 
 
-def test_unassign_category_uses_shared_revision(write_setup):
+def test_unassign_category_uses_shared_revision(write_setup, monkeypatch):
     from uuid import uuid4
 
     from app.auth.models import User
     from app.models import Category, CompetitionCategory
     from app.review.service import unassign_category
 
+    monkeypatch.setattr("app.review.service.require_coordination", lambda *a: None)
     session, competition = write_setup
     category = Category(id=3, slug="example")
     link = CompetitionCategory(competition_id=7, category_id=3)
@@ -384,6 +388,7 @@ def test_existing_submission_approval_enters_context_before_submission_lock(
 
     session, competition = write_setup
     monkeypatch.setattr(service, "_admin_reviewer", lambda *_: object())
+    monkeypatch.setattr(service, "require_coordination", lambda *a: None)
 
     def stop_after_lock(_session, _submission_id):
         assert writes.locked_competition(session, 7) is competition
@@ -601,11 +606,13 @@ def test_entry_allows_unrelated_and_candidate_only_pending_state():
 
 
 @pytest.mark.parametrize("service", ["accept", "unassign", "approve"])
-def test_service_entry_allows_unrelated_pending_work(write_setup, service):
+def test_service_entry_allows_unrelated_pending_work(write_setup, monkeypatch, service):
     from uuid import uuid4
 
     from app.auth.models import User
 
+    monkeypatch.setattr("app.review.service.require_coordination", lambda *a: None)
+    monkeypatch.setattr("app.submissions.service.require_coordination", lambda *a: None)
     session, _ = write_setup
     user = User(id=uuid4(), email="pending@example.test")
     session.new = {user}
@@ -639,7 +646,8 @@ def test_selected_evidence_mutation_is_canonical(state):
             writes.guard_canonical_entry(session)
 
 
-def test_wrong_competition_evidence_rejected_before_query_or_changes(write_setup):
+def test_wrong_competition_evidence_rejected_before_query_or_changes(write_setup, monkeypatch):
+    monkeypatch.setattr("app.review.service.require_coordination", lambda *a: None)
     session, competition = write_setup
     evidence = FieldEvidence(
         id=3, competition_id=8, field_name="title", field_key="",
@@ -660,6 +668,7 @@ def test_caller_managed_approval_failure_does_not_rollback_outer(write_setup, mo
     from app.submissions import service
 
     session, _ = write_setup
+    monkeypatch.setattr(service, "require_coordination", lambda *a: None)
     monkeypatch.setattr(service, "_admin_reviewer", lambda *_: object())
     monkeypatch.setattr(service, "_locked_submission", MagicMock(side_effect=RuntimeError("fail")))
     with pytest.raises(RuntimeError, match="fail"):
@@ -727,9 +736,11 @@ def test_existing_provenance_fails_closed_even_with_loaded_association(published
 
 
 @pytest.fixture
-def real_event_context():
+def real_event_context(monkeypatch):
     from sqlalchemy import event, inspect
     from sqlalchemy.orm.attributes import set_committed_value
+
+    monkeypatch.setattr(writes, "require_coordination", lambda *a: None)
 
     class OfflineSession(Session):
         def scalar(self, statement, **kwargs):
@@ -807,6 +818,8 @@ def test_approval_between_helpers_has_no_write_permission(
     session, competition, _, flushed = real_event_context
     submission = SimpleNamespace(id=9, status="under_review", official_url="https://example.org")
     reviewer = SimpleNamespace(id=1)
+    monkeypatch.setattr(service, "require_coordination", lambda *_: None)
+    monkeypatch.setattr(service, "enroll_session", lambda *_: None)
     monkeypatch.setattr(service, "_admin_reviewer", lambda *_: reviewer)
     monkeypatch.setattr(service, "_locked_submission", lambda *_: submission)
     monkeypatch.setattr(service, "_validate_approval_snapshot", lambda *_: ([], []))
@@ -905,6 +918,8 @@ def test_category_removal_declares_exact_rows(real_event_context, monkeypatch, i
     from app.models import Category, CompetitionCategory, EvidenceReviewEvent
     from app.review.service import unassign_category
 
+    monkeypatch.setattr("app.review.service.require_coordination", lambda *_: None)
+    monkeypatch.setattr("app.review.service.enroll_session", lambda *_: None)
     session, a, b, flushed = real_event_context
     category = Category(id=10, slug="science")
     link = CompetitionCategory(competition_id=1, category_id=10, is_primary=False)
@@ -995,6 +1010,7 @@ def test_new_approval_initial_insert_is_explicit(
 
     from app.submissions import service
 
+    monkeypatch.setattr(service, "require_coordination", lambda *a: None)
     session, a, b, flushed = real_event_context
     if restore:
         a.title = "rejected"
@@ -1005,6 +1021,8 @@ def test_new_approval_initial_insert_is_explicit(
         assert session.info[writes._BLOCKED]
     submission = SimpleNamespace(id=9, status="under_review", official_url="https://example.org")
     reviewer = SimpleNamespace(id=1)
+    monkeypatch.setattr(service, "require_coordination", lambda *_: None)
+    monkeypatch.setattr(service, "enroll_session", lambda *_: None)
     monkeypatch.setattr(service, "_admin_reviewer", lambda *_: reviewer)
     monkeypatch.setattr(service, "_locked_submission", lambda *_: submission)
     monkeypatch.setattr(service, "_validate_approval_snapshot", lambda *_: ([], []))
@@ -1080,8 +1098,10 @@ def test_new_approval_initial_insert_is_explicit(
         session.rollback()
 
 
-def test_initial_insert_failure_preserves_exception_and_blocks_later_flush():
+def test_initial_insert_failure_preserves_exception_and_blocks_later_flush(monkeypatch):
     from sqlalchemy import event
+
+    monkeypatch.setattr(writes, "require_coordination", lambda *a: None)
 
     class InsertionFailure(Exception):
         pass

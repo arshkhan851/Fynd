@@ -9,12 +9,21 @@ from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.auth.dependencies import get_current_user, require_admin
+from app.auth.dependencies import (
+    get_coordinated_current_user,
+    get_current_user,
+    require_admin,
+    require_coordinated_admin,
+)
 from app.auth.models import User
 from app.competition_changes import service
-from app.competition_changes.schemas import ApprovalDecision, parse_change_request
+from app.competition_changes.schemas import (
+    ApprovalDecision,
+    OwnerChangeRequest,
+    parse_change_request,
+)
 from app.competition_mutations import CanonicalMutationError, guard_canonical_entry
-from app.database import get_db
+from app.database import get_coordinated_db, get_db
 from app.models import (
     Competition,
     CompetitionChangeEvent,
@@ -26,6 +35,9 @@ router = APIRouter(tags=["competition-changes"])
 DB = Annotated[Session, Depends(get_db)]
 Owner = Annotated[User, Depends(get_current_user)]
 Admin = Annotated[User, Depends(require_admin)]
+CoordinatedDB = Annotated[Session, Depends(get_coordinated_db)]
+CoordinatedOwner = Annotated[User, Depends(get_coordinated_current_user)]
+CoordinatedAdmin = Annotated[User, Depends(require_coordinated_admin)]
 
 
 def response(db, row):
@@ -88,16 +100,28 @@ def managed(db: DB, user: Owner, offset: Annotated[int, Query(ge=0)] = 0):
     return [dict(id=c.id, revision=c.revision, values=service.snapshot(db, c)) for c in rows]
 
 
-@router.post("/competitions/{competition_id}/change-requests", status_code=201)
-async def create(competition_id: int, request: Request, db: DB, user: Owner):
-    guard_canonical_entry(db)
+async def _read_owner_change_request(request: Request) -> OwnerChangeRequest:
+    """Stream and validate the bounded payload before acquiring the global gate."""
     raw = bytearray()
     async for chunk in request.stream():
         raw.extend(chunk)
         if len(raw) > 65536:
             raise HTTPException(413, "Change request is too large")
     try:
-        payload = parse_change_request(bytes(raw), owner=True)
+        return parse_change_request(bytes(raw), owner=True)
+    except ValueError as exc:
+        raise translate(exc) from None
+
+
+@router.post("/competitions/{competition_id}/change-requests", status_code=201)
+def create(
+    competition_id: int,
+    payload: Annotated[OwnerChangeRequest, Depends(_read_owner_change_request)],
+    db: CoordinatedDB,
+    user: CoordinatedOwner,
+):
+    guard_canonical_entry(db)
+    try:
         row = service.create_request(db, competition_id, user, payload)
         result = response(db, row)
         db.commit()
@@ -162,12 +186,23 @@ def decision(db, request_id, user, action, payload):
 
 
 @router.post("/admin/competition-changes/{request_id}/{action}")
-def admin_decision(request_id: UUID, action: str, payload: ApprovalDecision, db: DB, admin: Admin):
+def admin_decision(
+    request_id: UUID,
+    action: str,
+    payload: ApprovalDecision,
+    db: CoordinatedDB,
+    admin: CoordinatedAdmin,
+):
     if action not in {"start-review", "approve", "reject"}:
         raise HTTPException(404, "Unknown action")
     return decision(db, request_id, admin, action, payload)
 
 
 @router.post("/competition-changes/{request_id}/withdraw")
-def withdraw(request_id: UUID, payload: ApprovalDecision, db: DB, user: Owner):
+def withdraw(
+    request_id: UUID,
+    payload: ApprovalDecision,
+    db: CoordinatedDB,
+    user: CoordinatedOwner,
+):
     return decision(db, request_id, user, "withdraw", payload)

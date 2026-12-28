@@ -77,6 +77,8 @@ def _session_pair(monkeypatch, *, revisions=(4, 9), ids=(2, 8), redirects=None, 
         if flush_error:
             raise flush_error
 
+    monkeypatch.setattr(writes, "require_coordination", lambda *a: None)
+    monkeypatch.setattr(duplicates, "require_coordination", lambda *a: None)
     monkeypatch.setattr(session, "in_transaction", lambda: True)
     monkeypatch.setattr(session, "begin_nested", begin_nested)
     monkeypatch.setattr(session, "get_nested_transaction", lambda: nested)
@@ -275,8 +277,9 @@ def test_duplicate_decision_service_records_supported_actions(
 ):
     candidate = SimpleNamespace(review_state="pending")
     admin = SimpleNamespace(id=uuid4())
-    db = SimpleNamespace(added=[])
+    db = SimpleNamespace(added=[], in_transaction=lambda: True)
     db.add = db.added.append
+    monkeypatch.setattr(duplicates, "require_coordination", lambda *_: None)
     monkeypatch.setattr(duplicates, "guard_canonical_entry", lambda *_: None)
     monkeypatch.setattr(duplicates, "_candidate_for_update", lambda *_: candidate)
     monkeypatch.setattr(duplicates, "_has_overlapping_same_decision", lambda *_: False)
@@ -332,7 +335,8 @@ def test_duplicate_decision_service_records_supported_actions(
 def test_confirm_same_requires_canonical_selection(monkeypatch):
     admin = SimpleNamespace(id=uuid4())
     candidate = SimpleNamespace(review_state="pending")
-    db = SimpleNamespace()
+    db = SimpleNamespace(in_transaction=lambda: True)
+    monkeypatch.setattr(duplicates, "require_coordination", lambda *_: None)
     monkeypatch.setattr(duplicates, "guard_canonical_entry", lambda *_: None)
     monkeypatch.setattr(duplicates, "_candidate_for_update", lambda *_: candidate)
     monkeypatch.setattr("app.competition_changes.service.actor", lambda *_a, **_k: admin)
@@ -368,8 +372,9 @@ def test_confirm_same_redirects_one_of_two_published_records(monkeypatch):
         id=8, title="Duplicate", publication_state="published", is_published=True
     )
     assert available_details(canonical) and available_details(duplicate)
-    db = SimpleNamespace(added=[])
+    db = SimpleNamespace(added=[], in_transaction=lambda: True)
     db.add = db.added.append
+    monkeypatch.setattr(duplicates, "require_coordination", lambda *_: None)
     monkeypatch.setattr(duplicates, "guard_canonical_entry", lambda *_: None)
     monkeypatch.setattr(duplicates, "_candidate_for_update", lambda *_: candidate)
     monkeypatch.setattr(duplicates, "_has_overlapping_same_decision", lambda *_: False)
@@ -411,7 +416,8 @@ def test_confirm_same_preserves_visibility_by_requiring_published_survivor(monke
     candidate = SimpleNamespace(review_state="pending")
     canonical = SimpleNamespace(id=2, duplicate_of_id=None, publication_state="unpublished")
     published_duplicate = SimpleNamespace(id=8, duplicate_of_id=None, publication_state="published")
-    db = SimpleNamespace()
+    db = SimpleNamespace(in_transaction=lambda: True)
+    monkeypatch.setattr(duplicates, "require_coordination", lambda *_: None)
     monkeypatch.setattr(duplicates, "guard_canonical_entry", lambda *_: None)
     monkeypatch.setattr(duplicates, "_candidate_for_update", lambda *_: candidate)
     monkeypatch.setattr(duplicates, "_has_overlapping_same_decision", lambda *_: False)
@@ -453,9 +459,10 @@ def test_confirm_same_returns_stale_revision_conflict(monkeypatch):
         yield  # pragma: no cover
 
     monkeypatch.setattr(duplicates, "canonical_write_pair", stale_scope)
+    monkeypatch.setattr(duplicates, "require_coordination", lambda *_: None)
     with pytest.raises(duplicates.DuplicateConflict, match="revisions are stale"):
         duplicates.decide(
-            SimpleNamespace(),
+            SimpleNamespace(in_transaction=lambda: True),
             a_id=2,
             b_id=8,
             admin=admin,
@@ -539,10 +546,11 @@ def test_duplicate_reversal_records_append_only_reversal(monkeypatch):
         set_committed_value(competition, "publication_state", "published")
         set_committed_value(competition, "is_published", True)
     assert not available_details(source)
-    db = SimpleNamespace(added=[])
+    db = SimpleNamespace(added=[], in_transaction=lambda: True)
     db.get = lambda *_: original
     db.add = db.added.append
     db.scalars = lambda *_: _Rows([target, source])
+    monkeypatch.setattr(duplicates, "require_coordination", lambda *_: None)
 
     def scalar(statement):
         entity = statement.column_descriptions[0]["entity"]

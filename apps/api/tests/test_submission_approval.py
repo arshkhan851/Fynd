@@ -11,8 +11,9 @@ from sqlalchemy.orm import Session
 
 from app.auth.models import User, UserSession
 from app.auth.service import _hash_token
+from app.competition_coordination import begin_connection, enroll_session
 from app.competition_mutations import canonical_write
-from app.database import engine, get_db
+from app.database import engine, get_coordinated_db, get_db
 from app.evidence_vocabulary import REVIEW_SUPPORTED_EVIDENCE_FIELDS
 from app.main import app
 from app.models import (
@@ -52,16 +53,34 @@ guard_isolated_postgres_integration_tests()
 @pytest.fixture
 def approval_db() -> Generator[Session, None, None]:
     connection = engine.connect()
-    transaction = connection.begin()
+    handle = begin_connection(connection)
     db = Session(bind=connection, join_transaction_mode="create_savepoint")
+    db.info["_coord_handle"] = handle
+
+    def coordinated_db() -> Generator[Session, None, None]:
+        with handle.session() as coord_db:
+            yield coord_db
+
     app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_coordinated_db] = coordinated_db
     try:
         yield db
     finally:
         app.dependency_overrides.pop(get_db, None)
+        app.dependency_overrides.pop(get_coordinated_db, None)
         db.close()
-        transaction.rollback()
+        handle.rollback()
         connection.close()
+
+
+def _approve_coordinated(db: Session, **kwargs) -> tuple[OrganizerSubmission, Competition]:
+    """Run direct approve_submission calls inside a fresh joined coordinated session."""
+    handle = db.info["_coord_handle"]
+    with handle.session() as coord_db:
+        submission, approved = approve_submission(coord_db, **kwargs, commit=False)
+        submission_id, competition_id = submission.id, approved.id
+        coord_db.commit()
+    return db.get(OrganizerSubmission, submission_id), db.get(Competition, competition_id)
 
 
 @pytest.fixture
@@ -427,12 +446,14 @@ def test_submission_acceptance_rejects_foreign_source_and_snapshot_evidence(
     foreign_evidence = add_evidence(foreign_source, target_spec)
     target_evidence = add_evidence(target_source, target_spec)
 
+    handle = db.info["_coord_handle"]
     with (
         pytest.raises(ReviewError, match="not linked to the locked submission"),
-        canonical_write(db, competition.id, expected_revision=competition.revision),
+        handle.session() as coord_db,
+        canonical_write(coord_db, competition.id, expected_revision=competition.revision),
     ):
         accept_submission_evidence(
-            db,
+            coord_db,
             foreign_evidence.id,
             submission_id=submission.id,
             source_id=foreign_source.id,
@@ -442,10 +463,11 @@ def test_submission_acceptance_rejects_foreign_source_and_snapshot_evidence(
         )
     with (
         pytest.raises(ReviewError, match="not part of the validated submission snapshot"),
-        canonical_write(db, competition.id, expected_revision=competition.revision),
+        handle.session() as coord_db,
+        canonical_write(coord_db, competition.id, expected_revision=competition.revision),
     ):
         accept_submission_evidence(
-            db,
+            coord_db,
             target_evidence.id,
             submission_id=submission.id,
             source_id=target_source.id,
@@ -455,10 +477,11 @@ def test_submission_acceptance_rejects_foreign_source_and_snapshot_evidence(
         )
     with (
         pytest.raises(ReviewError, match="outside the validated submission snapshot"),
-        canonical_write(db, competition.id, expected_revision=competition.revision),
+        handle.session() as coord_db,
+        canonical_write(coord_db, competition.id, expected_revision=competition.revision),
     ):
         accept_submission_evidence(
-            db,
+            coord_db,
             target_evidence.id,
             submission_id=submission.id,
             source_id=target_source.id,
@@ -483,7 +506,7 @@ def test_approval_can_use_explicit_existing_competition_and_organizer(approval_d
     submission_id, _ = _make_under_review(client, db, categories=False)
     admin = _admin_login(client, db, "existing")
 
-    submission, approved = approve_submission(
+    submission, approved = _approve_coordinated(
         db, submission_id=submission_id, reviewer=admin,
         existing_competition_id=existing_competition.id,
         existing_organizer_id=existing_organizer.id,
@@ -535,7 +558,7 @@ def test_multiple_submissions_can_preserve_provenance_to_same_competition(approv
             first_reviewer_id = admin.id
         else:
             second_reviewer_id = admin.id
-        approved_submission, approved = approve_submission(
+        approved_submission, approved = _approve_coordinated(
             db, submission_id=submission_id, reviewer=admin,
             existing_competition_id=competition.id, existing_organizer_id=organizer.id,
             expected_revision=competition.revision,
@@ -637,7 +660,7 @@ def _create_approved_organizer_source(db, client):
     db.commit()
     submission_id, _ = _make_under_review(client, db)
     admin = _admin_login(client, db, "provenance-first-admin")
-    submission, approved = approve_submission(
+    submission, approved = _approve_coordinated(
         db, submission_id=submission_id, reviewer=admin,
         existing_competition_id=competition.id, existing_organizer_id=organizer.id,
         expected_revision=competition.revision,
@@ -719,7 +742,7 @@ def test_existing_competition_reuse_rejects_invalid_provenance_atomically(
     before_publication = competition.is_published
     admin = _admin_login(client, db, f"provenance-reject-{invalid_provenance}")
     with pytest.raises(SubmissionValidationError):
-        approve_submission(
+        _approve_coordinated(
             db, submission_id=target_submission_id, reviewer=admin,
             existing_competition_id=competition.id, expected_revision=competition.revision,
         )
@@ -748,7 +771,7 @@ def test_kaggle_style_source_cannot_be_republished_by_submission_approval(
 
     admin = _admin_login(client, db, "kaggle-provenance-admin")
     with pytest.raises(SubmissionValidationError, match="non-organizer source provenance"):
-        approve_submission(
+        _approve_coordinated(
             db, submission_id=submission_id, reviewer=admin,
             existing_competition_id=competition.id, expected_revision=competition.revision,
         )
@@ -773,7 +796,7 @@ def test_approval_rejects_invalid_status_competition_and_organizer(approval_db, 
     admin = _admin_login(client, db, "invalid-ref-admin")
     before = _counts(db)
     with pytest.raises(SubmissionStateConflictError, match="competition was not found"):
-        approve_submission(
+        _approve_coordinated(
             db, submission_id=submission_id, reviewer=admin,
             existing_competition_id=999999999, expected_revision=0,
         )
@@ -878,21 +901,21 @@ def test_approval_failures_roll_back_competition_source_and_evidence(
             if any(isinstance(row, CompetitionOrganizer) for row in session.new):
                 raise RuntimeError("simulated relationship failure")
 
-        event.listen(db, "before_flush", fail_relationship_insert)
+        event.listen(Session, "before_flush", fail_relationship_insert)
     elif failure_point == "evidence_review_event":
 
         def fail_evidence_review_event_insert(session, _flush_context):
             if any(isinstance(row, EvidenceReviewEvent) for row in session.new):
                 raise RuntimeError("simulated evidence review-event insertion failure")
 
-        event.listen(db, "after_flush", fail_evidence_review_event_insert)
+        event.listen(Session, "after_flush", fail_evidence_review_event_insert)
     elif failure_point == "submission_review_event":
 
         def fail_review_event_insert(session, _flush_context):
             if any(isinstance(row, SubmissionReviewEvent) for row in session.new):
                 raise RuntimeError("simulated review-event insertion failure")
 
-        event.listen(db, "after_flush", fail_review_event_insert)
+        event.listen(Session, "after_flush", fail_review_event_insert)
     elif failure_point == "canonical_application":
         from app.review import service as review_service
 
@@ -919,11 +942,11 @@ def test_approval_failures_roll_back_competition_source_and_evidence(
         response = failure_client.post(f"/api/v1/admin/submissions/{submission_id}/approve")
     finally:
         if failure_point == "relationship":
-            event.remove(db, "before_flush", fail_relationship_insert)
+            event.remove(Session, "before_flush", fail_relationship_insert)
         if failure_point == "evidence_review_event":
-            event.remove(db, "after_flush", fail_evidence_review_event_insert)
+            event.remove(Session, "after_flush", fail_evidence_review_event_insert)
         if failure_point == "submission_review_event":
-            event.remove(db, "after_flush", fail_review_event_insert)
+            event.remove(Session, "after_flush", fail_review_event_insert)
 
     assert response.status_code == 500
     _assert_approval_rolled_back(db, submission_id, before)
@@ -986,12 +1009,21 @@ def test_concurrent_approval_attempts_publish_once_and_record_one_event(monkeypa
         submission_id = submission.id
 
     original_override = app.dependency_overrides.get(get_db)
+    original_coord_override = app.dependency_overrides.get(get_coordinated_db)
 
     def session_dependency():
         with SessionLocal() as db:
             yield db
 
+    def coordinated_session_dependency():
+        with SessionLocal() as db:
+            enroll_session(db)
+            yield db
+
     monkeypatch.setitem(app.dependency_overrides, get_db, session_dependency)
+    monkeypatch.setitem(
+        app.dependency_overrides, get_coordinated_db, coordinated_session_dependency
+    )
     barrier = Barrier(3)
 
     def attempt():
@@ -1025,6 +1057,10 @@ def test_concurrent_approval_attempts_publish_once_and_record_one_event(monkeypa
             app.dependency_overrides.pop(get_db, None)
         else:
             app.dependency_overrides[get_db] = original_override
+        if original_coord_override is None:
+            app.dependency_overrides.pop(get_coordinated_db, None)
+        else:
+            app.dependency_overrides[get_coordinated_db] = original_coord_override
         with SessionLocal() as db:
             competition_id = db.scalar(
                 select(OrganizerSubmission.approved_competition_id).where(

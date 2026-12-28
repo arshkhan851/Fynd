@@ -8,6 +8,7 @@ from sqlalchemy.orm import make_transient_to_detached
 
 from app import competition_mutations as writes
 from app.models import Competition, FieldEvidence
+from app.review import service as review_service
 from app.review.service import ReviewError, _apply_accepted_evidence
 
 
@@ -16,6 +17,8 @@ def fake_attachment(monkeypatch):
     # SQL/session lifecycle stand-in; real mapped histories and canonical context.
     # These date tests do not establish transaction or before_flush correctness.
     monkeypatch.setattr(writes, "object_session", lambda value: value._test_session)
+    monkeypatch.setattr(writes, "require_coordination", lambda *a: None)
+    monkeypatch.setattr(review_service, "require_coordination", lambda *a: None)
 
 
 class _NoSelectedEvidence:

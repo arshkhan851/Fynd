@@ -8,9 +8,9 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
-from app.auth.dependencies import get_current_user
+from app.auth.dependencies import get_coordinated_current_user, get_current_user
 from app.auth.models import User
-from app.database import get_db
+from app.database import get_coordinated_db, get_db
 from app.discovery.registry import RegistryError
 from app.main import app
 from app.models import FieldEvidence
@@ -49,7 +49,7 @@ def test_accept_endpoint_without_revision_fails_closed(admin_api_client):
     session.new = session.dirty = session.deleted = set()
     session.info = {}
     session.get.return_value = FieldEvidence(id=12, competition_id=5)
-    app.dependency_overrides[get_db] = lambda: session
+    app.dependency_overrides[get_coordinated_db] = lambda: session
     # Use the actual service, not a stubbed acceptance result. No SQL is executed.
     response = client.post("/api/v1/admin/evidence/12/accept")
     assert response.status_code == 422
@@ -67,8 +67,11 @@ def admin_api_client():
         is_active=True,
         is_admin=True,
     )
-    app.dependency_overrides[get_db] = lambda: object()
+    session = MagicMock(spec=Session)
+    app.dependency_overrides[get_db] = lambda: session
+    app.dependency_overrides[get_coordinated_db] = lambda: session
     app.dependency_overrides[get_current_user] = lambda: admin
+    app.dependency_overrides[get_coordinated_current_user] = lambda: admin
     try:
         with TestClient(app) as client:
             yield client, admin
@@ -261,6 +264,7 @@ def test_evidence_review_endpoints_require_an_active_admin(
             raise HTTPException(status_code=401, detail="Authentication required")
 
         app.dependency_overrides[get_current_user] = anonymous_user
+        app.dependency_overrides[get_coordinated_current_user] = anonymous_user
     else:
         non_admin = User(
             id=uuid4(),
@@ -269,6 +273,7 @@ def test_evidence_review_endpoints_require_an_active_admin(
             is_admin=False,
         )
         app.dependency_overrides[get_current_user] = lambda: non_admin
+        app.dependency_overrides[get_coordinated_current_user] = lambda: non_admin
 
     response = getattr(client, method)(path)
 
@@ -307,6 +312,8 @@ def test_review_mutations_use_authenticated_reviewer_not_request_data(
     assert response.json()["review_state"] == state
     assert received["evidence_id"] == 12
     assert received["reviewer"] is admin
+    received["session"].commit.assert_called_once_with()
+    received["session"].rollback.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -322,6 +329,8 @@ def test_review_mutations_map_service_errors(
     monkeypatch, admin_api_client, action, error, status_code
 ):
     client, _admin = admin_api_client
+    session = MagicMock(spec=Session)
+    app.dependency_overrides[get_coordinated_db] = lambda: session
 
     def fail(*_args, **_kwargs):
         raise ReviewError(error)
@@ -332,6 +341,29 @@ def test_review_mutations_map_service_errors(
 
     assert response.status_code == status_code
     assert response.json()["detail"] == error
+    session.rollback.assert_called_once_with()
+    session.commit.assert_not_called()
+
+
+@pytest.mark.parametrize("action", ["accept", "reject"])
+def test_evidence_commit_failure_rolls_back_and_suppresses_details(
+    monkeypatch, admin_api_client, action
+):
+    client, _ = admin_api_client
+    session = MagicMock(spec=Session)
+    session.commit.side_effect = RuntimeError("private exception details")
+    app.dependency_overrides[get_coordinated_db] = lambda: session
+    evidence = SimpleNamespace(
+        id=12, competition_id=5, field_name="title", field_key="",
+        review_state="selected" if action == "accept" else "rejected",
+        reviewed_at=datetime(2026, 1, 2, tzinfo=UTC),
+    )
+    monkeypatch.setattr(review_router, f"{action}_evidence", lambda *a, **k: evidence)
+    response = client.post(f"/api/v1/admin/evidence/12/{action}", json={"expected_revision": 3})
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Evidence decision could not be recorded"}
+    session.commit.assert_called_once_with()
+    session.rollback.assert_called_once_with()
 
 
 @pytest.mark.parametrize(
@@ -408,9 +440,11 @@ def test_duplicate_routes_require_active_admin(
         def anonymous_user():
             raise HTTPException(status_code=401, detail="Authentication required")
         app.dependency_overrides[get_current_user] = anonymous_user
+        app.dependency_overrides[get_coordinated_current_user] = anonymous_user
     else:
         user = User(id=uuid4(), email="non-admin@example.test", is_active=True, is_admin=False)
         app.dependency_overrides[get_current_user] = lambda: user
+        app.dependency_overrides[get_coordinated_current_user] = lambda: user
     response = (
         getattr(client, method)(path, json=body)
         if body is not None
@@ -442,7 +476,7 @@ def test_duplicate_decision_forwards_both_revisions_and_selected_survivor(
 ):
     client, admin = admin_api_client
     session = MagicMock(spec=Session)
-    app.dependency_overrides[get_db] = lambda: session
+    app.dependency_overrides[get_coordinated_db] = lambda: session
     observed = {}
     event = SimpleNamespace(id=uuid4(), action=action)
     def decide(db, **kwargs):
@@ -468,7 +502,7 @@ def test_duplicate_decision_forwards_both_revisions_and_selected_survivor(
 def test_duplicate_stale_conflict_rolls_back_without_retry(monkeypatch, admin_api_client):
     client, _admin = admin_api_client
     session = MagicMock(spec=Session)
-    app.dependency_overrides[get_db] = lambda: session
+    app.dependency_overrides[get_coordinated_db] = lambda: session
     calls = []
     def stale(*_args, **_kwargs):
         calls.append(True)
@@ -489,7 +523,7 @@ def test_duplicate_stale_conflict_rolls_back_without_retry(monkeypatch, admin_ap
 def test_duplicate_reversal_forwards_revisions_and_commits(monkeypatch, admin_api_client):
     client, admin = admin_api_client
     session = MagicMock(spec=Session)
-    app.dependency_overrides[get_db] = lambda: session
+    app.dependency_overrides[get_coordinated_db] = lambda: session
     observed = {}
     event_id = uuid4()
     event = SimpleNamespace(id=uuid4(), action="reversed")

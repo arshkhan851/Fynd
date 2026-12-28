@@ -4,6 +4,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from app.competition_coordination import CoordinationError, enroll_session
 from app.database import SessionLocal
 from app.discovery import DiscoveryCandidate, persist_candidates
 from app.discovery.kaggle import KaggleDiscoveryAdapter, KaggleDiscoveryError
@@ -97,12 +98,19 @@ def main() -> int:
         return 1
     try:
         with SessionLocal() as session:
+            if candidates:
+                enroll_session(session)
             summary = persist_candidates(
                 session,
                 candidates,
                 allowed_hosts,
                 registry_source_id=registry_source_id,
             )
+            if candidates:
+                session.commit()
+    except CoordinationError as exc:
+        print(f"Discovery coordination failed: {exc.category.value}", file=sys.stderr)
+        return 1
     except RegistryError as exc:
         print(f"Discovery authorization refused: {exc}", file=sys.stderr)
         return 1

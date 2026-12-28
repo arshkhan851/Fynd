@@ -11,6 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.auth.models import User
+from app.competition_coordination import enroll_session, require_coordination
 from app.competition_mutations import (
     CanonicalMutationError,
     canonical_write,
@@ -203,6 +204,15 @@ def _transaction(session: Session):
     return nullcontext() if session.in_transaction() else session.begin()
 
 
+def _coordinate(session: Session, *, commit: bool = True):
+    owns_transaction = commit and not session.in_transaction()
+    if owns_transaction:
+        enroll_session(session)
+    else:
+        require_coordination(session)
+    return session.get_transaction() if owns_transaction else nullcontext()
+
+
 def list_pending_evidence(
     session: Session, limit: int = 100, field_name: str | None = None
 ) -> list[dict[str, Any]]:
@@ -388,7 +398,7 @@ def accept_evidence(
     guard_canonical_entry(session)
     if not commit and not session.in_transaction():
         raise ReviewError("caller-managed evidence acceptance requires an active transaction")
-    transaction = _transaction(session) if commit else nullcontext()
+    transaction = _coordinate(session, commit=commit)
     with transaction, session.begin_nested():
         evidence = session.get(FieldEvidence, evidence_id)
         if evidence is None:
@@ -453,6 +463,7 @@ def accept_submission_evidence(
     """Accept only evidence matching a validated, locked organizer submission snapshot."""
     if not session.in_transaction():
         raise ReviewError("submission evidence acceptance requires the approval transaction")
+    require_coordination(session)
     competition = locked_competition(session, competition_id)
     submission = session.scalar(
         select(OrganizerSubmission)
@@ -526,6 +537,7 @@ def _apply_accepted_evidence(
     reviewer: User,
 ) -> None:
     require_canonical_write(competition, session)
+    require_coordination(session)
     if evidence.competition_id != competition.id:
         raise ReviewError("evidence does not belong to the locked competition")
     if evidence.field_name != "category":
@@ -630,7 +642,8 @@ def create_category_proposal(
     is_primary: bool = False,
 ) -> FieldEvidence:
     guard_canonical_entry(session)
-    with _transaction(session), session.begin_nested():
+    transaction = _coordinate(session)
+    with transaction, session.begin_nested():
         competition = session.scalar(
             select(Competition)
             .where(Competition.id == competition_id)
@@ -678,7 +691,8 @@ def unassign_category(
     expected_revision: int | None = None,
 ) -> None:
     guard_canonical_entry(session)
-    with _transaction(session), session.begin_nested():
+    transaction = _coordinate(session)
+    with transaction, session.begin_nested():
         with canonical_write(
             session, competition_id, expected_revision=expected_revision
         ):
@@ -737,7 +751,8 @@ def reject_evidence(
     session: Session, evidence_id: int, *, reviewer: User | None = None
 ) -> FieldEvidence:
     guard_canonical_entry(session)
-    with _transaction(session), session.begin_nested():
+    transaction = _coordinate(session)
+    with transaction, session.begin_nested():
         evidence = session.scalar(
             select(FieldEvidence).where(FieldEvidence.id == evidence_id).with_for_update()
         )

@@ -14,7 +14,7 @@ import pytest
 from app import persistence_verification as runner
 
 
-@pytest.mark.parametrize("suite", ["persistence", "phase3f"])
+@pytest.mark.parametrize("suite", ["persistence", "phase3f", "coordination", "review", "changes"])
 def test_explicit_suite_selection(monkeypatch, suite):
     run = runner.VerificationRun("a619d34e7b20", env={}, suite=suite)
     monkeypatch.setattr(run, "verify_runtime", Mock())
@@ -2406,8 +2406,8 @@ def test_browser_worker_gates_and_scopes_execution(monkeypatch, failure, capsys)
         assert not any("--reporter=json" in call.args[0] for call in calls.call_args_list)
 
 
-def test_test_reporting_does_not_emit_parameters_or_failure_bodies(capsys):
-    module = runner.MODULE
+@pytest.mark.parametrize("module", [runner.MODULE, runner.COORDINATION_MODULE])
+def test_test_reporting_does_not_emit_parameters_or_failure_bodies(capsys, module):
     runner.report_test_results(
         module, f"{module}::test_example[private-token] FAILED [100%]\nsecret traceback"
     )

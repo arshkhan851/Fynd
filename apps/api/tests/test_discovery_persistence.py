@@ -13,11 +13,11 @@ from integration_database_guard import (
 )
 from sqlalchemy import delete, event, exists, func, inspect, select, text
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session
 
 guard_isolated_postgres_integration_tests()
 
 from app.auth.models import User  # noqa: E402
+from app.competition_coordination import begin_connection, enroll_session  # noqa: E402
 from app.database import SessionLocal, engine  # noqa: E402
 from app.discovery import (  # noqa: E402
     DiscoveryCandidate,
@@ -56,8 +56,8 @@ def db_session():
         connection = engine.connect()
     except SQLAlchemyError:
         pytest.skip("PostgreSQL is unavailable for discovery persistence tests")
-    transaction = connection.begin()
-    session = Session(bind=connection)
+    handle = begin_connection(connection)
+    session = handle.session()
     reviewer = User(email=f"discovery-reviewer-{uuid4().hex}@example.test")
     session.add(reviewer)
     session.flush()
@@ -66,7 +66,7 @@ def db_session():
         yield session
     finally:
         session.close()
-        transaction.rollback()
+        handle.rollback()
         connection.close()
 
 
@@ -878,7 +878,24 @@ def test_concurrent_same_url_refreshes_retain_distinct_observations_once(monkeyp
 
     monkeypatch.setattr(persistence, "_acquire_source_url_lock", observe_lock_attempt)
     caller_session = SessionLocal()
-    caller_transaction = caller_session.begin()
+    enroll_session(caller_session)
+    caller_transaction = caller_session.get_transaction()
+    caller_backend_pid = (
+        caller_session.connection().exec_driver_sql("SELECT pg_backend_pid()").scalar_one()
+    )
+
+    def observe_gate_attempt(conn, cursor, statement, parameters, context, executemany):
+        if (
+            capture_second_backend.is_set()
+            and not second_backend_ready.is_set()
+            and "pg_advisory_xact_lock(" in statement
+        ):
+            pid = conn.connection.dbapi_connection.info.backend_pid
+            if pid != caller_backend_pid:
+                second_backend_pid.append(pid)
+                second_backend_ready.set()
+
+    event.listen(engine, "before_cursor_execute", observe_gate_attempt)
     executor = ThreadPoolExecutor(max_workers=1)
     worker_future = None
     try:
@@ -892,13 +909,11 @@ def test_concurrent_same_url_refreshes_retain_distinct_observations_once(monkeyp
 
         def refresh_with_second_observation():
             with SessionLocal() as worker_session:
-                worker_session.execute(text("SET LOCAL lock_timeout = '10s'"))
                 result = persist_candidates(
                     worker_session,
                     [second_candidate],
                     {"example.test"},
                 )
-                worker_session.commit()
                 return result
 
         capture_second_backend.set()
@@ -954,6 +969,7 @@ def test_concurrent_same_url_refreshes_retain_distinct_observations_once(monkeyp
         ) == 1
         assert all(row.review_state == "candidate" for row in observations)
     finally:
+        event.remove(engine, "before_cursor_execute", observe_gate_attempt)
         if caller_transaction.is_active:
             caller_transaction.rollback()
         caller_session.close()
@@ -1530,7 +1546,24 @@ def test_concurrent_ingestion_waits_for_caller_transaction_and_counts_existing(m
 
     monkeypatch.setattr(persistence, "_acquire_source_url_lock", observe_lock_attempt)
     caller_session = SessionLocal()
-    caller_transaction = caller_session.begin()
+    enroll_session(caller_session)
+    caller_transaction = caller_session.get_transaction()
+    caller_backend_pid = (
+        caller_session.connection().exec_driver_sql("SELECT pg_backend_pid()").scalar_one()
+    )
+
+    def observe_gate_attempt(conn, cursor, statement, parameters, context, executemany):
+        if (
+            capture_second_backend.is_set()
+            and not second_backend_ready.is_set()
+            and "pg_advisory_xact_lock(" in statement
+        ):
+            pid = conn.connection.dbapi_connection.info.backend_pid
+            if pid != caller_backend_pid:
+                second_backend_pid.append(pid)
+                second_backend_ready.set()
+
+    event.listen(engine, "before_cursor_execute", observe_gate_attempt)
     worker_future = None
     executor = ThreadPoolExecutor(max_workers=1)
     try:
@@ -1540,9 +1573,6 @@ def test_concurrent_ingestion_waits_for_caller_transaction_and_counts_existing(m
 
         def ingest_with_separate_session():
             with SessionLocal() as worker_session:
-                # Bound the lock wait in case the test fails before it can
-                # observe pg_stat_activity and release the first transaction.
-                worker_session.execute(text("SET LOCAL lock_timeout = '10s'"))
                 return persist_candidates(worker_session, [candidate], {"example.test"})
 
         capture_second_backend.set()
@@ -1602,6 +1632,7 @@ def test_concurrent_ingestion_waits_for_caller_transaction_and_counts_existing(m
         assert competition_count == 1
         assert source_count == 1
     finally:
+        event.remove(engine, "before_cursor_execute", observe_gate_attempt)
         if caller_transaction.is_active:
             caller_transaction.rollback()
         caller_session.close()
@@ -1918,7 +1949,24 @@ def test_concurrent_same_url_different_registry_id_fails_second_candidate(
 
     monkeypatch.setattr(persistence, "_acquire_source_url_lock", observe_lock_attempt)
     caller_session = SessionLocal()
-    caller_transaction = caller_session.begin()
+    enroll_session(caller_session)
+    caller_transaction = caller_session.get_transaction()
+    caller_backend_pid = (
+        caller_session.connection().exec_driver_sql("SELECT pg_backend_pid()").scalar_one()
+    )
+
+    def observe_gate_attempt(conn, cursor, statement, parameters, context, executemany):
+        if (
+            capture_second_backend.is_set()
+            and not second_backend_ready.is_set()
+            and "pg_advisory_xact_lock(" in statement
+        ):
+            pid = conn.connection.dbapi_connection.info.backend_pid
+            if pid != caller_backend_pid:
+                second_backend_pid.append(pid)
+                second_backend_ready.set()
+
+    event.listen(engine, "before_cursor_execute", observe_gate_attempt)
     executor = ThreadPoolExecutor(max_workers=1)
     worker_future = None
     try:
@@ -1932,7 +1980,6 @@ def test_concurrent_same_url_different_registry_id_fails_second_candidate(
 
         def persist_with_second_identity():
             with SessionLocal() as worker_session:
-                worker_session.execute(text("SET LOCAL lock_timeout = '10s'"))
                 return _persist_candidates(
                     worker_session,
                     [second_candidate],
@@ -1991,6 +2038,7 @@ def test_concurrent_same_url_different_registry_id_fails_second_candidate(
         assert sources[0].registry_source_id == first_registry_id
         assert evidence_count == 1
     finally:
+        event.remove(engine, "before_cursor_execute", observe_gate_attempt)
         if caller_transaction.is_active:
             caller_transaction.rollback()
         caller_session.close()

@@ -11,6 +11,7 @@ import httpx
 from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session
 
+from app.competition_coordination import CoordinationError, enroll_session
 from app.discovery.extraction_persistence import persist_extraction_candidate
 from app.discovery.kaggle import KaggleDiscoveryAdapter
 from app.discovery.ollama import OllamaExtractionClient
@@ -185,6 +186,8 @@ def execute_selected_sources(
                 fetch_transport=fetch_transport, trigger=trigger,
             )
             prepared_sources.append((source, None, prepared))
+        except CoordinationError:
+            raise
         except Exception as exc:
             prepared_sources.append((None, SourceExecutionOutcome(
                 source_id, "failed", source.homepage_url,
@@ -197,6 +200,8 @@ def execute_selected_sources(
 
 def _persist_prepared_sources(session, prepared_sources, *, registry_path=None, trigger="manual"):
     """Parent-only persistence phase; contains no remote discovery calls."""
+    if any(failure is None for _, failure, _ in prepared_sources):
+        enroll_session(session)
     outcomes = []
     for source, failure, prepared in prepared_sources:
         if failure is not None:
@@ -208,6 +213,8 @@ def _persist_prepared_sources(session, prepared_sources, *, registry_path=None, 
                 summary = _persist_source(
                     session, source, prepared, registry_path=registry_path, trigger=trigger,
                 )
+        except CoordinationError:
+            raise
         except Exception as exc:
             outcomes.append(
                 SourceExecutionOutcome(

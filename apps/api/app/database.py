@@ -8,6 +8,8 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.engine.url import make_url
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
+from app.competition_coordination import enroll_session
+
 _REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 load_dotenv(_REPOSITORY_ROOT / ".env", override=False)
 
@@ -42,6 +44,17 @@ class Base(DeclarativeBase):
 
 def get_db() -> Generator[Session, None, None]:
     with SessionLocal() as session:
+        yield session
+
+
+def get_coordinated_db() -> Generator[Session, None, None]:
+    """Opt-in mutation dependency; endpoint owns commit, scope exit closes leftovers.
+
+    Authentication and the endpoint must BOTH depend on this function so FastAPI
+    shares its cached Session. Ordinary get_db/read-only requests remain ungated.
+    """
+    with SessionLocal() as session:
+        enroll_session(session)
         yield session
 
 

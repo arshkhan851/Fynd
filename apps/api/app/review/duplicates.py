@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 
 from sqlalchemy import or_, select
 
+from app.competition_coordination import enroll_session, require_coordination
 from app.competition_mutations import (
     CanonicalMutationError,
     canonical_write_pair,
@@ -271,6 +272,10 @@ def decide(
         raise ValueError("unsupported duplicate decision")
     clean_reason = _reason(reason)
     guard_canonical_entry(db)
+    if not db.in_transaction():
+        enroll_session(db)
+    else:
+        require_coordination(db)
     from app.competition_changes.service import actor as validate_actor
 
     actor = validate_actor(db, admin, admin=True)
@@ -345,6 +350,10 @@ def reverse(db, *, event_id, admin, reason, expected_a, expected_b):
     """Reverse a consolidation only while both records remain at its revisions."""
     clean_reason = _reason(reason)
     guard_canonical_entry(db)
+    if not db.in_transaction():
+        enroll_session(db)
+    else:
+        require_coordination(db)
     from app.competition_changes.service import actor as validate_actor
 
     actor = validate_actor(db, admin, admin=True)

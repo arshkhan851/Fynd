@@ -33,6 +33,8 @@ def test_decision_uses_canonical_context_and_existing_audit(monkeypatch, action)
         competition.revision += 1
 
     monkeypatch.setattr(service, "guard_canonical_entry", lambda *_: None)
+    monkeypatch.setattr(service, "enroll_session", lambda *_: None)
+    monkeypatch.setattr(service, "require_coordination", lambda *_: None)
     monkeypatch.setattr(service, "canonical_write", write)
     actor = MagicMock()
     monkeypatch.setattr(service.changes, "actor", actor)
@@ -82,6 +84,8 @@ def test_discovery_migration_extends_only_action_constraint():
 def test_inactive_or_nonadmin_actor_stops_before_canonical_write(monkeypatch):
     db = MagicMock()
     monkeypatch.setattr(service, "guard_canonical_entry", lambda *_: None)
+    monkeypatch.setattr(service, "enroll_session", lambda *_: None)
+    monkeypatch.setattr(service, "require_coordination", lambda *_: None)
     monkeypatch.setattr(
         service.changes,
         "actor",
@@ -108,6 +112,8 @@ def test_invalid_transition_has_no_audit_or_content_write(monkeypatch, state, al
     db = MagicMock()
     db.scalar.side_effect = [9, SimpleNamespace(after_revision=4) if already_decided else None]
     monkeypatch.setattr(service, "guard_canonical_entry", lambda *_: None)
+    monkeypatch.setattr(service, "enroll_session", lambda *_: None)
+    monkeypatch.setattr(service, "require_coordination", lambda *_: None)
     monkeypatch.setattr(service.changes, "actor", lambda *a, **kw: None)
 
     @contextmanager

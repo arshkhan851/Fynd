@@ -7,6 +7,11 @@ from hashlib import sha256
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.competition_coordination import (
+    CoordinationError,
+    enroll_session,
+    require_coordination,
+)
 from app.discovery.candidates import (
     DateObservationField,
     DateOnlyObservation,
@@ -220,7 +225,12 @@ def persist_candidates(
 
     discovered = existing = failed = skipped = 0
     skipped_fields: set[str] = set()
-    transaction = nullcontext() if session.in_transaction() else session.begin()
+    owns_transaction = not session.in_transaction()
+    if owns_transaction:
+        enroll_session(session)
+    else:
+        require_coordination(session)
+    transaction = session.get_transaction() if owns_transaction else nullcontext()
     with transaction:
         for candidate_index, (candidate, evidence_specs, candidate_skipped_fields) in enumerate(
             prepared_candidates, start=1
@@ -296,6 +306,8 @@ def persist_candidates(
                     discovered += 1
                     skipped += len(candidate_skipped_fields)
                     skipped_fields.update(candidate_skipped_fields)
+            except CoordinationError:
+                raise
             except Exception as exc:
                 failed += 1
                 logger.warning(

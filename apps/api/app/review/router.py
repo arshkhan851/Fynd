@@ -4,10 +4,10 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.auth.dependencies import require_admin
+from app.auth.dependencies import require_admin, require_coordinated_admin
 from app.auth.models import User
 from app.competition_changes import service as change_service
-from app.database import get_db
+from app.database import get_coordinated_db, get_db
 from app.discovery.registry import RegistryError
 from app.models import Competition, CompetitionSource, EvidenceReviewEvent, FieldEvidence
 from app.review import discovery_lifecycle, duplicates
@@ -61,8 +61,8 @@ def decide_duplicate_candidate(
     a_id: Annotated[int, Path(ge=1)],
     b_id: Annotated[int, Path(ge=1)],
     payload: DuplicateDecisionRequest,
-    db: Annotated[Session, Depends(get_db)],
-    admin: Annotated[User, Depends(require_admin)],
+    db: Annotated[Session, Depends(get_coordinated_db)],
+    admin: Annotated[User, Depends(require_coordinated_admin)],
 ):
     try:
         event = duplicates.decide(
@@ -96,8 +96,8 @@ def decide_duplicate_candidate(
 def reverse_duplicate_consolidation(
     event_id: Annotated[str, Path()],
     payload: DuplicateReversalRequest,
-    db: Annotated[Session, Depends(get_db)],
-    admin: Annotated[User, Depends(require_admin)],
+    db: Annotated[Session, Depends(get_coordinated_db)],
+    admin: Annotated[User, Depends(require_coordinated_admin)],
 ):
     from uuid import UUID
 
@@ -134,8 +134,8 @@ def reverse_duplicate_consolidation(
 def decide_discovery(
     competition_id: Annotated[int, Path(ge=1)],
     payload: "DiscoveryDecision",
-    db: Annotated[Session, Depends(get_db)],
-    admin: Annotated[User, Depends(require_admin)],
+    db: Annotated[Session, Depends(get_coordinated_db)],
+    admin: Annotated[User, Depends(require_coordinated_admin)],
 ):
     try:
         discovery_lifecycle.apply(db, competition_id, admin, payload)
@@ -289,26 +289,38 @@ def get_admin_evidence(
 def accept_admin_evidence(
     payload: EvidenceAcceptanceRequest,
     evidence_id: Annotated[int, Path(ge=1, le=9_223_372_036_854_775_807)],
-    db: Annotated[Session, Depends(get_db)],
-    admin: Annotated[User, Depends(require_admin)],
+    db: Annotated[Session, Depends(get_coordinated_db)],
+    admin: Annotated[User, Depends(require_coordinated_admin)],
 ) -> EvidenceMutationResponse:
     try:
         evidence = accept_evidence(
             db, evidence_id, reviewer=admin, expected_revision=payload.expected_revision
         )
+        response = _mutation_response(evidence)
+        db.commit()
     except ReviewError as exc:
+        db.rollback()
         raise _review_error(exc) from exc
-    return _mutation_response(evidence)
+    except Exception:
+        db.rollback()
+        raise HTTPException(503, "Evidence decision could not be recorded") from None
+    return response
 
 
 @router.post("/{evidence_id}/reject", response_model=EvidenceMutationResponse)
 def reject_admin_evidence(
     evidence_id: Annotated[int, Path(ge=1, le=9_223_372_036_854_775_807)],
-    db: Annotated[Session, Depends(get_db)],
-    admin: Annotated[User, Depends(require_admin)],
+    db: Annotated[Session, Depends(get_coordinated_db)],
+    admin: Annotated[User, Depends(require_coordinated_admin)],
 ) -> EvidenceMutationResponse:
     try:
         evidence = reject_evidence(db, evidence_id, reviewer=admin)
+        response = _mutation_response(evidence)
+        db.commit()
     except ReviewError as exc:
+        db.rollback()
         raise _review_error(exc) from exc
-    return _mutation_response(evidence)
+    except Exception:
+        db.rollback()
+        raise HTTPException(503, "Evidence decision could not be recorded") from None
+    return response

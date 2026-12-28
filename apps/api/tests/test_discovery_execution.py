@@ -17,6 +17,7 @@ from app.discovery.registry import RegistryError
 @pytest.fixture(autouse=True)
 def fake_html_preparation(monkeypatch):
     monkeypatch.setattr(execution, "prepare_html", lambda *a, **k: object())
+    monkeypatch.setattr(execution, "enroll_session", lambda *a: None)
 
 
 def _source(

@@ -7,6 +7,7 @@ from sqlalchemy import or_, select
 
 from app.auth.models import User
 from app.competition_changes.schemas import AdminChangeRequest, OwnerChangeRequest
+from app.competition_coordination import enroll_session, require_coordination
 from app.competition_mutations import canonical_write, guard_canonical_entry, write_canonical_fields
 from app.models import (
     Category,
@@ -134,6 +135,10 @@ def event(db, request, user, previous, new, reason, *, before=None, after=None):
 
 def create_request(db, competition_id, user, payload):
     guard_canonical_entry(db)
+    if not db.in_transaction():
+        enroll_session(db)
+    else:
+        require_coordination(db)
     actor(db, user)
     with db.begin_nested():
         competition = db.scalar(
@@ -187,6 +192,7 @@ def create_request(db, competition_id, user, payload):
 
 
 def _apply_content(db, competition, request, admin):
+    require_coordination(db)
     values = dict(
             schema_version=1,
             action=request.action,
@@ -328,6 +334,10 @@ def _apply_content(db, competition, request, admin):
 
 def decide(db, request_id, user, decision, *, expected_revision=None, reason):
     guard_canonical_entry(db)
+    if not db.in_transaction():
+        enroll_session(db)
+    else:
+        require_coordination(db)
     actor(db, user, admin=decision != "withdraw")
     if not reason.strip() or len(reason) > 2000:
         raise ValueError("A decision reason of 1–2000 characters is required")

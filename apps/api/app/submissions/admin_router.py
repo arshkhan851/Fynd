@@ -6,9 +6,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
-from app.auth.dependencies import require_admin
+from app.auth.dependencies import require_admin, require_coordinated_admin
 from app.auth.models import User
-from app.database import get_db
+from app.competition_coordination import CoordinationError
+from app.database import get_coordinated_db, get_db
 from app.models import (
     OrganizerSubmission,
     OrganizerSubmissionCategory,
@@ -197,8 +198,8 @@ def reject(
 @router.post("/{submission_id}/approve", response_model=AdminSubmissionDetailResponse)
 def approve(
     submission_id: int,
-    db: Annotated[Session, Depends(get_db)],
-    admin: Annotated[User, Depends(require_admin)],
+    db: Annotated[Session, Depends(get_coordinated_db)],
+    admin: Annotated[User, Depends(require_coordinated_admin)],
     payload: ApproveSubmissionRequest | None = None,
 ) -> AdminSubmissionDetailResponse:
     try:
@@ -215,6 +216,13 @@ def approve(
         submission = db.scalar(_admin_query().where(OrganizerSubmission.id == submission_id))
         assert submission is not None
         return _detail(submission)
+    except CoordinationError:
+        if db.in_transaction():
+            db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Submission approval could not be recorded",
+        ) from None
     except (
         SubmissionAuthorizationError,
         SubmissionNotFoundError,

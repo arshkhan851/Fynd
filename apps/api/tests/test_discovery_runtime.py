@@ -73,15 +73,21 @@ def test_remote_work_outside_transactions_and_failure_isolation(monkeypatch):
         def __exit__(self, *args):
             pass
 
-        @contextmanager
-        def begin(self):
+        def in_transaction(self):
+            return active
+
+        def commit(self):
             nonlocal active
-            active = True
-            try:
-                yield
-                events.append("commit")
-            finally:
-                active = False
+            active = False
+            events.append("commit")
+
+        def rollback(self):
+            nonlocal active
+            active = False
+
+    def enroll(session):
+        nonlocal active
+        active = True
 
     def work(name, **kwargs):
         assert not active
@@ -92,6 +98,7 @@ def test_remote_work_outside_transactions_and_failure_isolation(monkeypatch):
 
     monkeypatch.setattr(runtime, "authorize_source_execution", lambda name, **k: source(name))
     monkeypatch.setattr(runtime, "run_worker", work)
+    monkeypatch.setattr(runtime, "enroll_session", enroll)
     monkeypatch.setattr(runtime, "configure_transaction", lambda session: None)
     monkeypatch.setattr(runtime, "persist_candidates",
                         lambda *a, **k: DiscoverySummary(discovered=1))
@@ -130,18 +137,22 @@ def test_fence_precedes_persistence_and_failure_record_uses_fresh_transaction(mo
         def __exit__(self, *args):
             pass
 
-        @contextmanager
-        def begin(self):
+        def in_transaction(self):
+            return active
+
+        def commit(self):
             nonlocal active
-            active = True
-            try:
-                yield
-                events.append("commit")
-            except Exception:
-                events.append("rollback")
-                raise
-            finally:
-                active = False
+            active = False
+            events.append("commit")
+
+        def rollback(self):
+            nonlocal active
+            active = False
+            events.append("rollback")
+
+    def enroll(session):
+        nonlocal active
+        active = True
 
     class Store:
         def __init__(self, factory):
@@ -169,6 +180,7 @@ def test_fence_precedes_persistence_and_failure_record_uses_fresh_transaction(mo
     monkeypatch.setattr(runtime, "ScheduleStore", Store)
     monkeypatch.setattr(runtime, "authorize_source_execution", lambda name, **k: source(name))
     monkeypatch.setattr(runtime, "run_worker", lambda *a, **k: response())
+    monkeypatch.setattr(runtime, "enroll_session", enroll)
     monkeypatch.setattr(runtime, "configure_transaction", lambda session: None)
     monkeypatch.setattr(runtime, "fence", fence)
     monkeypatch.setattr(runtime, "persist_candidates", persist)
@@ -212,8 +224,44 @@ def test_successful_empty_kaggle_discovery_is_not_a_persistence_failure(monkeypa
     monkeypatch.setattr(runtime, "authorize_source_execution",
                         lambda *a, **k: source("kaggle", "official_client"))
     monkeypatch.setattr(runtime, "run_worker", lambda *a, **k: data)
+    monkeypatch.setattr(runtime, "enroll_session", lambda session: None)
     monkeypatch.setattr(runtime, "configure_transaction", lambda session: None)
     monkeypatch.setattr(runtime, "persist_candidates", lambda *a, **k: DiscoverySummary())
     outcome, = runtime.execute_discovery(lambda: session, ["kaggle"])
     assert outcome.status == "succeeded"
     assert outcome.discovered == outcome.existing == 0
+
+
+def test_coordination_error_escapes_without_running_next_source(monkeypatch):
+    from app.competition_coordination import CoordinationError, Failure
+
+    calls = []
+    rolled_back = []
+
+    class FakeSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def in_transaction(self):
+            return True
+
+        def rollback(self):
+            rolled_back.append(True)
+
+    def fail_enroll(session):
+        raise CoordinationError(Failure.TIMEOUT)
+
+    def work(name, **kwargs):
+        calls.append(name)
+        return response(name)
+
+    monkeypatch.setattr(runtime, "authorize_source_execution", lambda name, **k: source(name))
+    monkeypatch.setattr(runtime, "run_worker", work)
+    monkeypatch.setattr(runtime, "enroll_session", fail_enroll)
+    with pytest.raises(CoordinationError, match=Failure.TIMEOUT):
+        runtime.execute_discovery(FakeSession, ["first", "second"])
+    assert calls == ["first"]
+    assert rolled_back == [True]

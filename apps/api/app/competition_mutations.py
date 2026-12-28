@@ -11,6 +11,7 @@ from contextvars import ContextVar
 from sqlalchemy import event, inspect, select
 from sqlalchemy.orm import Session, object_session
 
+from app.competition_coordination import require_coordination
 from app.models import (
     Competition,
     CompetitionCategory,
@@ -172,6 +173,7 @@ def write_canonical_fields(value, fields, *, session=None, insert=False, delete=
     if session is not None and session is not db:
         raise CanonicalMutationError("wrong mutation session")
     require_canonical_write(competition, db)
+    require_coordination(db)
     _refuse_unresolved_flush(db, None, None)
     state = inspect(value)
     if value is not competition and state.dict.get("competition_id") != competition.id:
@@ -218,6 +220,7 @@ def insert_unpublished_competition(session: Session) -> Competition:
     savepoint = session.get_nested_transaction()
     if not session.in_transaction() or savepoint is None:
         raise CanonicalMutationError("initial insertion requires a caller-owned savepoint")
+    require_coordination(session)
     fields = {"is_published": False, "publication_state": "unpublished", "revision": 0}
     competition = Competition(**fields)
     token = _initial_insert.set((session, competition, fields, savepoint))
@@ -310,6 +313,7 @@ def canonical_write(
         raise CanonicalMutationError("competition ID must be a positive integer")
     if not session.in_transaction():
         raise CanonicalMutationError("canonical write requires a caller-owned transaction")
+    require_coordination(session)
     with session.begin_nested() as savepoint:
         competition = session.scalar(
             select(Competition)
@@ -416,6 +420,7 @@ def canonical_write_pair(
         raise CanonicalMutationError("redirect source IDs must be integers")
     if not session.in_transaction():
         raise CanonicalMutationError("canonical write requires a caller-owned transaction")
+    require_coordination(session)
     for source, target in updates.items():
         if target is not None and (
             type(target) is not int or target not in ordered_ids or target == source

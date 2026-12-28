@@ -3,6 +3,7 @@
 import time
 from dataclasses import dataclass
 
+from app.competition_coordination import CoordinationError, enroll_session
 from app.discovery.execution import _validate_source_ids
 from app.discovery.parent_validation import validated_candidates
 from app.discovery.persistence import persist_candidates
@@ -81,25 +82,41 @@ def execute_discovery(
             if time.monotonic() >= source_deadline:
                 raise WorkerFailure("timeout")
             stage = "persistence_failed"
-            with session_factory() as session, session.begin():
-                configure_transaction(session)
-                if claim is not None:
-                    fence(session, claim)
-                # Reauthorize after obtaining the fence, immediately before persistence.
-                final = authorize_source_execution(source_id, trigger=trigger, environ=auth_env)
-                if final != current:
-                    raise RegistryError("source changed before persistence")
-                summary = persist_candidates(
-                    session, candidates, set(final.access["allowed_hosts"]),
-                    registry_source_id=source_id,
-                )
-                if summary.failed or (candidates and not (summary.discovered or summary.existing)):
-                    raise ValueError("candidate persistence did not succeed")
-                status = "succeeded" if summary.discovered or not candidates else "existing"
-                if claim is not None:
-                    complete(session, claim, status)
+            with session_factory() as session:
+                try:
+                    enroll_session(session)
+                    configure_transaction(session)
+                    if claim is not None:
+                        fence(session, claim)
+                    # Reauthorize after obtaining the fence, immediately before persistence.
+                    final = authorize_source_execution(source_id, trigger=trigger, environ=auth_env)
+                    if final != current:
+                        raise RegistryError("source changed before persistence")
+                    summary = persist_candidates(
+                        session, candidates, set(final.access["allowed_hosts"]),
+                        registry_source_id=source_id,
+                    )
+                    if summary.failed or (
+                        candidates and not (summary.discovered or summary.existing)
+                    ):
+                        raise ValueError("candidate persistence did not succeed")
+                    status = "succeeded" if summary.discovered or not candidates else "existing"
+                    if claim is not None:
+                        complete(session, claim, status)
+                    session.commit()
+                except BaseException:
+                    if session.in_transaction():
+                        session.rollback()
+                    raise
             results.append(RuntimeOutcome(source_id, status, discovered=summary.discovered,
                                           existing=summary.existing))
+        except CoordinationError:
+            if claim is not None:
+                try:
+                    store.fail(claim, stage)
+                except Exception:
+                    pass
+            raise
         except StaleClaim:
             results.append(RuntimeOutcome(source_id, "stale", "interrupted"))
         except Exception as error:

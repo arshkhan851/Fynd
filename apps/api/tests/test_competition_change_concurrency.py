@@ -77,6 +77,7 @@ def lifecycle_case(monkeypatch):
     from app.auth.models import User
     from app.competition_changes import service
     from app.competition_changes.schemas import OwnerChangeRequest
+    from app.competition_coordination import enroll_session
     from app.submissions.consent import (
         CURRENT_CONSENT_DECLARATION_TEXT,
         CURRENT_CONSENT_DECLARATION_VERSION,
@@ -158,6 +159,7 @@ def lifecycle_case(monkeypatch):
             m=m,
             User=User,
             service=service,
+            enroll_session=enroll_session,
             control=control,
             new_engine=new_engine,
             cid=cid,
@@ -171,40 +173,48 @@ def lifecycle_case(monkeypatch):
         )
 
         def request(title, *, additional=False):
-            with Session(control) as db, db.begin():
-                payload = OwnerChangeRequest.model_validate(
-                    dict(
-                        schema_version=1,
-                        action="correct",
-                        base_revision=0,
-                        reason="Concurrency acceptance",
-                        changes={"fields": [dict(field="title", op="set", value=title)]},
-                        consent=consent,
+            with Session(control) as db:
+                try:
+                    enroll_session(db)
+                    payload = OwnerChangeRequest.model_validate(
+                        dict(
+                            schema_version=1,
+                            action="correct",
+                            base_revision=0,
+                            reason="Concurrency acceptance",
+                            changes={"fields": [dict(field="title", op="set", value=title)]},
+                            consent=consent,
+                        )
                     )
-                )
-                if not additional:
-                    row = service.create_request(db, cid, db.get(User, owner), payload)
-                else:
-                    # Creation forbids two open requests. Explicitly seed a schema-valid
-                    # historical competing state to test approval's revision protection.
-                    row = m.CompetitionChangeRequest(
-                        id=uuid4(),
-                        competition_id=cid,
-                        requester_user_id=owner,
-                        requester_kind="owner",
-                        originating_submission_id=sid,
-                        action="correct",
-                        status="pending",
-                        base_revision=0,
-                        base_values=service.snapshot(db, db.get(m.Competition, cid)),
-                        changes=payload.changes.model_dump(mode="json", exclude_unset=True),
-                        reason=payload.reason,
-                        consent_snapshot=consent,
-                    )
-                    db.add(row)
-                    db.flush()
-                    service.event(db, row, db.get(User, owner), None, "pending", row.reason)
-                return row.id
+                    if not additional:
+                        row = service.create_request(db, cid, db.get(User, owner), payload)
+                    else:
+                        # Creation forbids two open requests. Explicitly seed a schema-valid
+                        # historical competing state to test approval's revision protection.
+                        row = m.CompetitionChangeRequest(
+                            id=uuid4(),
+                            competition_id=cid,
+                            requester_user_id=owner,
+                            requester_kind="owner",
+                            originating_submission_id=sid,
+                            action="correct",
+                            status="pending",
+                            base_revision=0,
+                            base_values=service.snapshot(db, db.get(m.Competition, cid)),
+                            changes=payload.changes.model_dump(mode="json", exclude_unset=True),
+                            reason=payload.reason,
+                            consent_snapshot=consent,
+                        )
+                        db.add(row)
+                        db.flush()
+                        service.event(db, row, db.get(User, owner), None, "pending", row.reason)
+                    request_id = row.id
+                    db.commit()
+                    return request_id
+                except BaseException:
+                    if db.in_transaction():
+                        db.rollback()
+                    raise
 
         case.request = request
         yield case
@@ -298,31 +308,45 @@ def _race(case, requests, *, start_review):
             locked.set()
             assert release.wait(TIMEOUT), "Observer never released production lock"
 
+    def capture_worker_pid(conn, cursor, statement, parameters, context, executemany):
+        if "pg_advisory_xact_lock(" in statement:
+            pid = conn.connection.dbapi_connection.info.backend_pid
+            if 1 not in pids and pid != pids.get(0):
+                pids[1] = pid
+                b_ready.set()
+
     event.listen(engines[0], "after_cursor_execute", hold_lock)
+    event.listen(engines[1], "before_cursor_execute", capture_worker_pid)
 
     def worker(index):
         with Session(engines[index]) as db:
             try:
-                with db.begin():
-                    pids[index] = db.scalar(text("SELECT pg_backend_pid()"))
-                    if index == 1:
-                        b_ready.set()
-                    user = db.get(case.User, case.admins[index])
-                    if start_review:
-                        case.service.decide(
-                            db, requests[index], user, "start-review", reason="Race review"
-                        )
+                case.enroll_session(db)
+                if index == 0:
+                    pids[0] = db.scalar(text("SELECT pg_backend_pid()"))
+                user = db.get(case.User, case.admins[index])
+                if start_review:
                     case.service.decide(
-                        db,
-                        requests[index],
-                        user,
-                        "approve",
-                        expected_revision=0,
-                        reason="Race approval",
+                        db, requests[index], user, "start-review", reason="Race review"
                     )
+                case.service.decide(
+                    db,
+                    requests[index],
+                    user,
+                    "approve",
+                    expected_revision=0,
+                    reason="Race approval",
+                )
+                db.commit()
                 return "applied"
             except case.service.ChangeConflict as exc:
+                if db.in_transaction():
+                    db.rollback()
                 return str(exc)
+            except BaseException:
+                if db.in_transaction():
+                    db.rollback()
+                raise
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         a = pool.submit(worker, 0)
@@ -338,20 +362,18 @@ def _race(case, requests, *, start_review):
                 while True:
                     row = observer.execute(
                         text(
-                            "SELECT wait_event_type, query, pg_blocking_pids(pid) AS blockers "
+                            "SELECT wait_event_type, wait_event, pg_blocking_pids(pid) AS blockers "
                             "FROM pg_stat_activity WHERE pid = :pid"
                         ),
                         {"pid": pids[1]},
                     ).one()
-                    sql = " ".join(row.query.lower().split())
                     if (
                         row.wait_event_type == "Lock"
+                        and row.wait_event == "advisory"
                         and pids[0] in row.blockers
-                        and "from competitions" in sql
-                        and "for update" in sql
                     ):
                         break
-                    assert monotonic() < deadline, "No production competition lock contention"
+                    assert monotonic() < deadline, "No coordination advisory lock contention"
                     # Poll actual lock state; elapsed waiting is never proof of overlap.
                     release.wait(0.01)
                 assert not a.done() and not b.done()
@@ -391,7 +413,8 @@ def test_concurrent_admin_decisions_on_same_change_request(lifecycle_case):
 def test_competing_change_approvals_reject_stale_revision(lifecycle_case):
     case = lifecycle_case
     requests = (case.request("Winning title"), case.request("Losing title", additional=True))
-    with Session(case.control) as db, db.begin():
+    with Session(case.control) as db:
+        case.enroll_session(db)
         for request in requests:
             case.service.decide(
                 db,
@@ -400,6 +423,7 @@ def test_competing_change_approvals_reject_stale_revision(lifecycle_case):
                 "start-review",
                 reason="Prepare competing reviews",
             )
+        db.commit()
     before = _state(case)
     assert set(before["requests"].values()) == {"under_review"}
     assert before["canonical"][1] == 0 and len(before["events"]) == 4
@@ -414,7 +438,8 @@ def test_competing_change_approvals_reject_stale_revision(lifecycle_case):
 def test_mid_approval_failure_rolls_back_all_lifecycle_writes(lifecycle_case, monkeypatch):
     case = lifecycle_case
     request = case.request("Must roll back")
-    with Session(case.control) as db, db.begin():
+    with Session(case.control) as db:
+        case.enroll_session(db)
         case.service.decide(
             db,
             request,
@@ -422,6 +447,7 @@ def test_mid_approval_failure_rolls_back_all_lifecycle_writes(lifecycle_case, mo
             "start-review",
             reason="Prepare rollback",
         )
+        db.commit()
     before = _state(case)
     reached = Event()
     real_write = case.service.canonical_write
@@ -454,15 +480,22 @@ def test_mid_approval_failure_rolls_back_all_lifecycle_writes(lifecycle_case, mo
 
     monkeypatch.setattr(case.service, "canonical_write", fail_after_canonical_flush)
     with Session(case.new_engine()) as db:
-        with pytest.raises(InjectedFailure), db.begin():
-            case.service.decide(
-                db,
-                request,
-                db.get(case.User, case.admins[0]),
-                "approve",
-                expected_revision=0,
-                reason="Rollback acceptance",
-            )
+        with pytest.raises(InjectedFailure):
+            try:
+                case.enroll_session(db)
+                case.service.decide(
+                    db,
+                    request,
+                    db.get(case.User, case.admins[0]),
+                    "approve",
+                    expected_revision=0,
+                    reason="Rollback acceptance",
+                )
+                db.commit()
+            except BaseException:
+                if db.in_transaction():
+                    db.rollback()
+                raise
         assert not db.in_transaction()
     assert reached.is_set()
     assert _state(case) == before

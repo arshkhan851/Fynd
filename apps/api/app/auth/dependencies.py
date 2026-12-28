@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.auth.models import User, UserSession
 from app.auth.service import _hash_token
-from app.database import get_db
+from app.database import get_coordinated_db, get_db
 
 
 def get_current_user(
@@ -61,3 +61,17 @@ def require_admin(
             detail="Administrator access required",
         )
     return current_user
+
+
+def get_coordinated_current_user(
+    db: Annotated[Session, Depends(get_coordinated_db)],
+    session_token: Annotated[str | None, Cookie(alias="fynd_session")] = None,
+) -> User:
+    """Opt-in authentication using the endpoint's already-enrolled transaction."""
+    return get_current_user(db, session_token)
+
+
+def require_coordinated_admin(
+    current_user: Annotated[User, Depends(get_coordinated_current_user)],
+) -> User:
+    return require_admin(current_user)

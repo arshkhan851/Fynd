@@ -8,6 +8,7 @@ from sqlalchemy import select
 
 from app.competition_changes import service as changes
 from app.competition_changes.schemas import ApprovalDecision, Changes
+from app.competition_coordination import enroll_session, require_coordination
 from app.competition_mutations import canonical_write, guard_canonical_entry
 from app.models import CompetitionChangeEvent, CompetitionChangeRequest, CompetitionSource
 
@@ -26,6 +27,10 @@ class DiscoveryDecision(ApprovalDecision):
 
 def apply(db, competition_id, user, payload):
     guard_canonical_entry(db)
+    if not db.in_transaction():
+        enroll_session(db)
+    else:
+        require_coordination(db)
     changes.actor(db, user, admin=True)
     with canonical_write(
         db, competition_id, expected_revision=payload.expected_revision, lifecycle_action="correct"
