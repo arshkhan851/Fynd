@@ -297,11 +297,23 @@ def test_schema_constraints_revision_and_downgrade_guard(fixture):
     import importlib.util
     from pathlib import Path
 
+    from alembic.config import Config
     from alembic.migration import MigrationContext
     from alembic.operations import Operations
+    from alembic.script import ScriptDirectory
 
     db, user, ids = fixture
-    assert db.scalar(text("SELECT version_num FROM alembic_version")) == "b730e45f8c31"
+    api = Path(__file__).resolve().parents[1]
+    config = Config(str(api / "alembic.ini"))
+    config.set_main_option("script_location", str(api / "migrations"))
+    scripts = ScriptDirectory.from_config(config)
+    heads = scripts.get_heads()
+    current_revision = db.scalar(text("SELECT version_num FROM alembic_version"))
+    assert len(heads) == 1
+    assert current_revision == heads[0]
+    assert "b730e45f8c31" in {
+        rev.revision for rev in scripts.iterate_revisions(current_revision, "base")
+    }
     assert db.scalar(text("SHOW server_version")).startswith("17.6")
     schema = inspect(db.connection())
     assert {"participation_records", "participation_events"} <= set(schema.get_table_names())

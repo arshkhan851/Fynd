@@ -670,7 +670,7 @@ def _run_contained_command(args, *, env, cwd, timeout):
     _verified_process_exit()
     if process.__dict__.get("output_state", "complete") != "complete":
         raise OutputDrainError("Child output incomplete; command success cannot be established")
-    if "pytest" in args and args[-1] in (*QA_MODULES, *REVIEW_MODULES, CHANGE_CONCURRENCY_MODULE):
+    if "pytest" in args and args[-1] in ALLOWED_TEST_MODULES:
         report_test_results(args[-1], stdout)
     if process.returncode:
         if _is_runtime_verifier_command(args):

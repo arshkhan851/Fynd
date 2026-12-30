@@ -2412,3 +2412,66 @@ def test_test_reporting_does_not_emit_parameters_or_failure_bodies(capsys, modul
         module, f"{module}::test_example[private-token] FAILED [100%]\nsecret traceback"
     )
     assert capsys.readouterr().out == f"{module}::test_example FAILED\n"
+
+
+@pytest.mark.parametrize("module", [runner.COORDINATION_MODULE, runner.PIPELINE_MODULE])
+@pytest.mark.parametrize("returncode", [0, 1])
+def test_contained_command_reports_sanitized_outcomes_for_allowed_modules(
+    monkeypatch, capsys, module, returncode
+):
+    if os.name != "nt":
+        pytest.skip("Windows Job Object runner")
+    from app.discovery import windows_job
+
+    fake_secret = "FAKE_SECRET_TOKEN_9f8e7d"
+    fake_param = "param_dsn_password_123"
+    fake_traceback = "Traceback (most recent call last):\n  AssertionError: leaked_row_value"
+    fake_stderr = f"STDERR_LEAK {fake_secret} RuntimeError: boom"
+    second_outcome = "PASSED" if returncode == 0 else "FAILED"
+    stdout = (
+        f"{module}::test_alpha[{fake_param}] PASSED [ 50%]\n"
+        f"{module}::test_beta[{fake_secret}] {second_outcome} [100%]\n"
+        f"{fake_traceback}\n"
+        f"arbitrary output containing {fake_secret}\n"
+    )
+    expected_out = f"{module}::test_alpha PASSED\n{module}::test_beta {second_outcome}\n"
+
+    job = Mock()
+    process = Mock(returncode=returncode, output_state="complete")
+    process.communicate.return_value = (stdout, fake_stderr)
+    monkeypatch.setattr(windows_job, "WindowsJob", Mock(return_value=job))
+    monkeypatch.setattr(runner, "ContainedPopen", Mock(return_value=process))
+    monkeypatch.setattr(runner, "_wait_launcher", Mock())
+    monkeypatch.setattr(runner, "_close_process_pipes", Mock())
+    monkeypatch.setattr(runner, "_verified_process_exit", Mock())
+
+    command = [
+        sys.executable,
+        "-B",
+        "-m",
+        "pytest",
+        "-v",
+        "-ra",
+        "-p",
+        "no:cacheprovider",
+        module,
+    ]
+    if returncode == 0:
+        result = runner._run_contained_command(command, env={}, cwd=runner.ROOT, timeout=10)
+        assert result == stdout
+        error_text = ""
+    else:
+        with pytest.raises(runner.CommandNonzeroExitError) as exc_info:
+            runner._run_contained_command(command, env={}, cwd=runner.ROOT, timeout=10)
+        assert exc_info.value.returncode == 1
+        error_text = str(exc_info.value)
+
+    captured = capsys.readouterr()
+    assert captured.out == expected_out
+    assert captured.err == ""
+    for leaked in (fake_secret, fake_param, "Traceback", "leaked_row_value", "STDERR_LEAK"):
+        assert leaked not in captured.out
+        assert leaked not in captured.err
+        assert leaked not in error_text
+    job.terminate_and_wait.assert_called_once()
+    job.close.assert_called_once()
