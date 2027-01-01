@@ -37,46 +37,65 @@ export type DuplicateQueueItem = {
   competition_a_id: number;
   competition_b_id: number;
   title_a: string | null;
+  title_a_redacted?: boolean;
+  title_a_reason?: string | null;
   title_b: string | null;
+  title_b_redacted?: boolean;
+  title_b_reason?: string | null;
   score: number | string;
   review_state: string;
+  review_revision: number;
   revision_a: number;
   revision_b: number;
+  current_classification_event_id: string | null;
+  active_consolidation_event_id: string | null;
+  algorithm_version: string;
 };
+export type DuplicateFieldValue = string | { redacted: true; reason: string } | null;
 export type DuplicateEvidence = {
   id: number;
   field_name: string;
   field_key: string;
-  observed_value: Record<string, unknown>;
-  excerpt: string | null;
-  observed_at: string;
   review_state: string;
-  confidence: number | string | null;
+  redacted: boolean;
+  authorization_reason: string;
+  observed_value?: Record<string, unknown>;
+  excerpt?: string | null;
+  observed_at?: string;
+  confidence?: number | string | null;
+};
+export type DuplicateOrganizer = {
+  organizer_id: number;
+  name: string | null;
+  attribution: string;
+  authorized: boolean;
+  redacted?: boolean;
+  reason?: string;
 };
 export type DuplicateCompetition = {
   id: number;
-  title: string | null;
   revision: number;
+  assessment_revision: number;
   publication_state: string;
   duplicate_of_id: number | null;
-  official_url: string | null;
-  registration_url: string | null;
-  registration_deadline_on: string | null;
-  registration_deadline_at: string | null;
-  event_starts_on: string | null;
-  event_starts_at: string | null;
-  event_ends_on: string | null;
-  event_ends_at: string | null;
-  organizers: string[];
+  fields: Record<string, DuplicateFieldValue>;
+  organizers: DuplicateOrganizer[];
   sources: {
     id: number;
     source_kind: string;
     source_url: string | null;
+    source_url_redacted: boolean;
     publisher: string | null;
     registry_source_id: string | null;
     check_status: string;
     evidence: DuplicateEvidence[];
   }[];
+};
+export type DuplicateConsolidationImpact = {
+  token: string;
+  publication_safe: boolean;
+  complete: boolean;
+  overlapping_pairs_count: number;
 };
 export type DuplicateDetail = {
   candidate: {
@@ -86,18 +105,41 @@ export type DuplicateDetail = {
     matching_signals: Record<string, unknown>;
     algorithm_version: string;
     review_state: string;
+    review_revision: number;
+    lifecycle_status: string;
+    current_classification_event_id: string | null;
+    active_consolidation_event_id: string | null;
+    classification_valid: boolean;
+    stale_reasons: string[];
     created_at: string;
   };
+  assessment: {
+    schema_version: number;
+    algorithm_version: string;
+    evaluated_at: string;
+    valid_until: string | null;
+    assessment_complete: boolean;
+    incomplete_reasons: string[];
+    assessment_digest: string;
+    authorization_unavailable: boolean;
+  };
+  consolidation_impacts: Record<string, DuplicateConsolidationImpact>;
   competitions: [DuplicateCompetition, DuplicateCompetition];
   history: {
     id: string;
     administrator_id: string;
     action: string;
+    event_schema_version: number | null;
+    pair_review_revision: number | null;
     reason: string;
     created_at: string;
     resulting_a_revision: number;
     resulting_b_revision: number;
+    classification_event_id: string | null;
+    consolidation_event_id: string | null;
+    redirect_transition: Record<string, unknown> | null;
     can_reverse: boolean;
+    reversal_impact_token: string | null;
   }[];
 };
 
@@ -129,6 +171,48 @@ export function listDuplicateCandidates(base: string, offset = 0) {
   return duplicateApi<{ items: DuplicateQueueItem[]; has_more: boolean }>(base, `?limit=50&offset=${offset}`);
 }
 
+export function classifyDuplicate(
+  base: string,
+  aId: number,
+  bId: number,
+  input: {
+    action: "classified_same" | "classified_distinct";
+    reason: string;
+    expected_a_revision: number;
+    expected_b_revision: number;
+    expected_review_revision: number;
+    expected_classification_event_id: string | null;
+    assessment_digest: string;
+  },
+) {
+  return duplicateApi<{ status: string; event_id: string; action: string; pair_review_revision: number }>(
+    base,
+    `/${aId}/${bId}/classify`,
+    input,
+  );
+}
+
+export function consolidateDuplicate(
+  base: string,
+  aId: number,
+  bId: number,
+  input: {
+    survivor_competition_id: number;
+    reason: string;
+    expected_a_revision: number;
+    expected_b_revision: number;
+    expected_review_revision: number;
+    classification_event_id: string;
+    impact_token: string;
+  },
+) {
+  return duplicateApi<{ status: string; event_id: string; action: string; pair_review_revision: number }>(
+    base,
+    `/${aId}/${bId}/consolidate`,
+    input,
+  );
+}
+
 export function decideDuplicate(
   base: string,
   aId: number,
@@ -152,8 +236,10 @@ export function reverseDuplicate(base: string, eventId: string, input: {
   reason: string;
   expected_a_revision: number;
   expected_b_revision: number;
+  expected_review_revision?: number | null;
+  impact_token: string;
 }) {
-  return duplicateApi<{ status: string; event_id: string; action: string }>(
+  return duplicateApi<{ status: string; event_id: string; action: string; pair_review_revision?: number }>(
     base,
     `/events/${encodeURIComponent(eventId)}/reverse`,
     input,
@@ -161,14 +247,17 @@ export function reverseDuplicate(base: string, eventId: string, input: {
 }
 
 export function confirmDuplicateAction(
-  action: "confirmed_same" | "confirmed_distinct",
+  action: "confirmed_same" | "confirmed_distinct" | "classified_same" | "classified_distinct" | "consolidated",
   canonicalLabel: string | null,
   reason: string,
   confirm: (message: string) => boolean,
 ) {
-  if (!reason.trim() || (action === "confirmed_same" && !canonicalLabel)) return false;
-  const prompt = action === "confirmed_same"
-    ? `Keep “${canonicalLabel}” as the canonical survivor and redirect the other record? Both revisions are checked.`
-    : "Confirm these are distinct opportunities? This decision is recorded.";
+  if (!reason.trim()) return false;
+  if ((action === "confirmed_same" || action === "consolidated") && !canonicalLabel) return false;
+  const prompt = action === "classified_same"
+    ? "Classify these records as the same occurrence? No redirect or publication change occurs."
+    : action === "classified_distinct"
+      ? "Classify these records as distinct occurrences? No redirect or publication change occurs."
+      : `Keep “${canonicalLabel}” as the canonical survivor and redirect the other record? Both revisions are checked.`;
   return confirm(prompt);
 }

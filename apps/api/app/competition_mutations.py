@@ -19,6 +19,7 @@ from app.models import (
     CompetitionPrize,
     CompetitionSource,
     CompetitionTopic,
+    DuplicateAssessmentChange,
     FieldEvidence,
 )
 
@@ -27,6 +28,43 @@ class CanonicalMutationError(ValueError):
     """A canonical write lacks a valid context or uses a stale revision."""
 
 
+MATERIAL_COMPETITION_FIELDS = frozenset(
+    {
+        "title",
+        "description",
+        "eligibility_summary",
+        "format",
+        "official_url",
+        "registration_url",
+        "registration_opens_on",
+        "registration_opens_at",
+        "registration_deadline_on",
+        "registration_deadline_at",
+        "event_starts_on",
+        "event_starts_at",
+        "event_ends_on",
+        "event_ends_at",
+        "event_timezone",
+        "duplicate_of_id",
+    }
+)
+MATERIAL_EVIDENCE_FIELDS = frozenset(
+    {
+        "title",
+        "description",
+        "eligibility_summary",
+        "format",
+        "official_url",
+        "registration_url",
+        "registration_opens",
+        "registration_deadline",
+        "event_starts",
+        "event_ends",
+        "event_timezone",
+    }
+)
+_ASSESSMENT_CHANGE_MAX_BYTES = 1024 * 1024
+
 _active: ContextVar[tuple[Session, Competition, object] | None] = ContextVar(
     "canonical_write", default=None
 )
@@ -34,9 +72,87 @@ _pair_active: ContextVar[tuple | None] = ContextVar("canonical_pair_write", defa
 
 _approved = ContextVar("canonical_approved_changes", default=None)
 _initial_insert = ContextVar("canonical_initial_insert", default=None)
+_assessment_write: ContextVar[tuple[Session, int, int] | None] = ContextVar(
+    "assessment_revision_write", default=None
+)
+_material_changed: ContextVar[bool] = ContextVar("canonical_material_changed", default=False)
 
 _BLOCKED = "fynd_canonical_flush_protection"
 _CANONICAL_LINKS = (CompetitionCategory, CompetitionOrganizer, CompetitionPrize, CompetitionTopic)
+
+
+def _is_authorized_assessment_bump(session: Session, competition: Competition) -> bool:
+    token = _assessment_write.get()
+    if token is None or token[0] is not session:
+        return False
+    _, competition_id, expected_new = token
+    if competition.id != competition_id or competition.assessment_revision != expected_new:
+        return False
+    state = inspect(competition)
+    changed = [key for key, attr in state.attrs.items() if attr.history.has_changes()]
+    return changed == ["assessment_revision"]
+
+
+def bump_assessment_revision(
+    session: Session,
+    competition: Competition,
+    *,
+    reason_code: str,
+    before_value: dict | None = None,
+    after_value: dict | None = None,
+    provenance: dict | None = None,
+    actor_user_id=None,
+) -> int:
+    """Increment Competition.assessment_revision and append DuplicateAssessmentChange.
+
+    Caller must hold the coordination gate and row lock on ``competition`` inside
+    an active transaction/savepoint. Fails closed on overflow or oversize payload.
+    """
+    import json
+
+    require_coordination(session)
+    if not session.in_transaction():
+        raise CanonicalMutationError("assessment revision update requires an active transaction")
+    if not isinstance(reason_code, str) or not 1 <= len(reason_code.strip()) <= 64:
+        raise CanonicalMutationError("invalid assessment change reason code")
+    before = before_value if before_value is not None else None
+    after = after_value if after_value is not None else None
+    prov = {} if provenance is None else provenance
+    if (
+        (before is not None and not isinstance(before, dict))
+        or (after is not None and not isinstance(after, dict))
+        or not isinstance(prov, dict)
+    ):
+        raise CanonicalMutationError("assessment change payloads must be JSON objects")
+    total_bytes = sum(
+        len(json.dumps(item, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+        for item in (before, after, prov)
+        if item is not None
+    )
+    if total_bytes > _ASSESSMENT_CHANGE_MAX_BYTES:
+        raise CanonicalMutationError("assessment change payload exceeds size limit")
+    current = competition.assessment_revision
+    if type(current) is not int or not 0 <= current < 2**63 - 1:
+        raise CanonicalMutationError("assessment revision overflow or invalid state")
+    new_version = current + 1
+    token = _assessment_write.set((session, competition.id, new_version))
+    try:
+        competition.assessment_revision = new_version
+        session.add(
+            DuplicateAssessmentChange(
+                competition_id=competition.id,
+                new_version=new_version,
+                reason_code=reason_code.strip(),
+                before_value=before,
+                after_value=after,
+                provenance=prov,
+                actor_user_id=actor_user_id,
+            )
+        )
+        session.flush()
+    finally:
+        _assessment_write.reset(token)
+    return new_version
 
 
 def _pending_canonical(session: Session) -> set:
@@ -45,24 +161,30 @@ def _pending_canonical(session: Session) -> set:
     for value in set(session.new) | set(session.dirty) | set(session.deleted):
         state = inspect(value)
         if isinstance(value, Competition):
-            attributes = [column.key for column in state.mapper.column_attrs] + [
-                "category_links",
-                "organizer_links",
-                "topic_links",
-                "prizes",
-            ]
-            canonical = (
-                value in session.new
-                or value in session.deleted
-                or any(state.attrs[key].history.has_changes() for key in attributes)
-            )
+            if _is_authorized_assessment_bump(session, value):
+                canonical = False
+            else:
+                attributes = [column.key for column in state.mapper.column_attrs] + [
+                    "category_links",
+                    "organizer_links",
+                    "topic_links",
+                    "prizes",
+                ]
+                canonical = (
+                    value in session.new
+                    or value in session.deleted
+                    or any(state.attrs[key].history.has_changes() for key in attributes)
+                )
         elif isinstance(value, _CANONICAL_LINKS):
             canonical = True
         elif isinstance(value, CompetitionSource):
-            # New discovery provenance is candidate-only; existing provenance is protected.
+            # New discovery provenance and last_observed_at-only refreshes are non-canonical.
+            changed_cols = [
+                c.key for c in state.mapper.column_attrs if state.attrs[c.key].history.has_changes()
+            ]
             canonical = value not in session.new and (
                 value in session.deleted
-                or any(state.attrs[c.key].history.has_changes() for c in state.mapper.column_attrs)
+                or any(col != "last_observed_at" for col in changed_cols)
             )
         elif isinstance(value, FieldEvidence):
             history = state.attrs.review_state.history
@@ -199,6 +321,14 @@ def write_canonical_fields(value, fields, *, session=None, insert=False, delete=
         for key, attr in state.attrs.items()
     ):
         raise CanonicalMutationError("unexpected canonical field change")
+    if isinstance(value, Competition) and any(k in MATERIAL_COMPETITION_FIELDS for k in fields):
+        _material_changed.set(True)
+    elif isinstance(value, CompetitionOrganizer):
+        _material_changed.set(True)
+    elif isinstance(value, FieldEvidence) and state.dict.get("field_name") in (
+        MATERIAL_EVIDENCE_FIELDS
+    ):
+        _material_changed.set(True)
     _approved.get()[value] = (_fingerprint(db, value), expected.copy())
     _refuse_unresolved_flush(db, None, None)
 
@@ -326,13 +456,19 @@ def canonical_write(
         if competition.revision != expected_revision:
             raise CanonicalMutationError("competition revision is stale")
         original_state = competition.publication_state
+        original_assessment_revision = competition.assessment_revision
         token = _active.set((session, competition, savepoint))
         approved_token = _approved.set({})
+        material_token = _material_changed.set(False)
         try:
             yield competition
             require_canonical_write(competition, session)
             if competition.revision != expected_revision:
                 raise CanonicalMutationError("revision may only be changed by the write context")
+            if competition.assessment_revision != original_assessment_revision:
+                raise CanonicalMutationError(
+                    "assessment_revision may only be changed by the internal helper"
+                )
             permitted = {
                 "cancel": ({"published"}, "cancelled"),
                 "remove": ({"published", "cancelled"}, "removed"),
@@ -357,11 +493,32 @@ def canonical_write(
             ):
                 raise CanonicalMutationError("publication state and compatibility flag disagree")
             _refuse_unresolved_flush(session, None, None)
-            write_canonical_fields(
-                competition, {"revision": expected_revision + 1}, session=session
-            )
+            next_fields = {"revision": expected_revision + 1}
+            bump_assessment = _material_changed.get()
+            if bump_assessment:
+                next_assessment = original_assessment_revision + 1
+                if next_assessment >= 2**63 - 1:
+                    raise CanonicalMutationError("assessment revision overflow")
+                next_fields["assessment_revision"] = next_assessment
+            write_canonical_fields(competition, next_fields, session=session)
+            if bump_assessment:
+                session.add(
+                    DuplicateAssessmentChange(
+                        competition_id=competition.id,
+                        new_version=next_fields["assessment_revision"],
+                        reason_code=(
+                            f"canonical_{lifecycle_action}"
+                            if lifecycle_action
+                            else "canonical_material_update"
+                        ),
+                        before_value={"revision": expected_revision},
+                        after_value={"revision": expected_revision + 1},
+                        provenance={"kind": "canonical_write"},
+                    )
+                )
             session.flush()
         finally:
+            _material_changed.reset(material_token)
             _approved.reset(approved_token)
             _active.reset(token)
 
@@ -462,6 +619,10 @@ def canonical_write_pair(
             competition_id: competition.duplicate_of_id
             for competition_id, competition in competitions.items()
         }
+        original_assessment_revisions = {
+            competition_id: competition.assessment_revision
+            for competition_id, competition in competitions.items()
+        }
         if operation == "consolidate":
             source, target = next(iter(updates.items()))
             if target is None or original_redirects[source] is not None:
@@ -507,6 +668,10 @@ def canonical_write_pair(
                     raise CanonicalMutationError(
                         "revision may only be changed by the write context"
                     )
+                if competition.assessment_revision != original_assessment_revisions[competition_id]:
+                    raise CanonicalMutationError(
+                        "assessment_revision may only be changed by the internal helper"
+                    )
                 state = inspect(competition)
                 for key, attribute in state.attrs.items():
                     if not attribute.history.has_changes():
@@ -531,6 +696,26 @@ def canonical_write_pair(
                 permitted = {"revision": expected + 1}
                 if competition_id in updates:
                     permitted["duplicate_of_id"] = updates[competition_id]
+                if operation in {"consolidate", "reverse"}:
+                    next_assessment = original_assessment_revisions[competition_id] + 1
+                    if next_assessment >= 2**63 - 1:
+                        raise CanonicalMutationError("assessment revision overflow")
+                    competition.assessment_revision = next_assessment
+                    permitted["assessment_revision"] = next_assessment
+                    session.add(
+                        DuplicateAssessmentChange(
+                            competition_id=competition_id,
+                            new_version=next_assessment,
+                            reason_code=f"redirect_topology_{operation}",
+                            before_value={
+                                "duplicate_of_id": original_redirects[competition_id],
+                            },
+                            after_value={
+                                "duplicate_of_id": competition.duplicate_of_id,
+                            },
+                            provenance={"kind": "canonical_write_pair", "operation": operation},
+                        )
+                    )
                 _approved.get()[competition] = (_fingerprint(session, competition), permitted)
             _refuse_unresolved_flush(session, None, None)
             session.flush()

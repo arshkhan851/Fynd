@@ -8,9 +8,14 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
-from app.auth.dependencies import get_coordinated_current_user, get_current_user
+from app.auth.dependencies import (
+    get_coordinated_current_user,
+    get_current_user,
+    require_duplicate_review_admin,
+)
 from app.auth.models import User
-from app.database import get_coordinated_db, get_db
+from app.competition_coordination import CoordinationError, Failure
+from app.database import get_coordinated_db, get_db, get_duplicate_review_db
 from app.discovery.registry import RegistryError
 from app.main import app
 from app.models import FieldEvidence
@@ -70,8 +75,10 @@ def admin_api_client():
     session = MagicMock(spec=Session)
     app.dependency_overrides[get_db] = lambda: session
     app.dependency_overrides[get_coordinated_db] = lambda: session
+    app.dependency_overrides[get_duplicate_review_db] = lambda: session
     app.dependency_overrides[get_current_user] = lambda: admin
     app.dependency_overrides[get_coordinated_current_user] = lambda: admin
+    app.dependency_overrides[require_duplicate_review_admin] = lambda: admin
     try:
         with TestClient(app) as client:
             yield client, admin
@@ -401,7 +408,12 @@ def test_duplicate_queue_and_detail_are_admin_protected_service_reads(
 ):
     client, _admin = admin_api_client
     session = MagicMock(spec=Session)
-    app.dependency_overrides[get_db] = lambda: session
+
+    def fail_if_coordinated():
+        raise AssertionError("GET duplicate endpoints must not acquire the writer gate")
+
+    app.dependency_overrides[get_duplicate_review_db] = lambda: session
+    app.dependency_overrides[get_coordinated_db] = fail_if_coordinated
     monkeypatch.setattr(review_router.duplicates, "pending_candidates", lambda db, **kw: {
         "items": [{"competition_a_id": 3, "competition_b_id": 9}], "has_more": False
     })
@@ -422,12 +434,27 @@ def test_duplicate_queue_and_detail_are_admin_protected_service_reads(
     [
         ("get", "/api/v1/admin/duplicates", None),
         ("get", "/api/v1/admin/duplicates/3/9", None),
+        ("post", "/api/v1/admin/duplicates/3/9/classify", {
+            "action": "classified_distinct", "reason": "different events",
+            "expected_a_revision": 4, "expected_b_revision": 7,
+            "expected_review_revision": 0,
+            "assessment_digest": "dup-assess-v1:" + "a" * 64,
+        }),
+        ("post", "/api/v1/admin/duplicates/3/9/consolidate", {
+            "survivor_competition_id": 9, "reason": "same event",
+            "expected_a_revision": 4, "expected_b_revision": 7,
+            "expected_review_revision": 1,
+            "classification_event_id": "00000000-0000-0000-0000-000000000001",
+            "impact_token": "dup-impact-v1:" + "b" * 64,
+        }),
         ("post", "/api/v1/admin/duplicates/3/9/decision", {
             "action": "confirmed_distinct", "reason": "different events",
             "expected_a_revision": 4, "expected_b_revision": 7,
         }),
         ("post", "/api/v1/admin/duplicates/events/00000000-0000-0000-0000-000000000001/reverse", {
             "reason": "reverse", "expected_a_revision": 5, "expected_b_revision": 8,
+            "expected_review_revision": 2,
+            "impact_token": "dup-reversal-impact-v1:" + "c" * 64,
         }),
     ],
 )
@@ -441,10 +468,16 @@ def test_duplicate_routes_require_active_admin(
             raise HTTPException(status_code=401, detail="Authentication required")
         app.dependency_overrides[get_current_user] = anonymous_user
         app.dependency_overrides[get_coordinated_current_user] = anonymous_user
+        app.dependency_overrides[require_duplicate_review_admin] = anonymous_user
     else:
         user = User(id=uuid4(), email="non-admin@example.test", is_active=True, is_admin=False)
         app.dependency_overrides[get_current_user] = lambda: user
         app.dependency_overrides[get_coordinated_current_user] = lambda: user
+
+        def forbidden_admin():
+            raise HTTPException(status_code=403, detail="Admin access required")
+
+        app.dependency_overrides[require_duplicate_review_admin] = forbidden_admin
     response = (
         getattr(client, method)(path, json=body)
         if body is not None
@@ -467,36 +500,131 @@ def test_duplicate_decision_requires_canonical_selection_before_service(
     assert called == []
 
 
-@pytest.mark.parametrize(
-    "action,canonical_id",
-    [("confirmed_distinct", None), ("confirmed_same", 9)],
-)
-def test_duplicate_decision_forwards_both_revisions_and_selected_survivor(
-    monkeypatch, admin_api_client, action, canonical_id
+def test_deprecated_duplicate_decision_returns_409_and_rolls_back(
+    monkeypatch, admin_api_client
 ):
+    client, _admin = admin_api_client
+    session = MagicMock(spec=Session)
+    session.info = {}
+    session.in_transaction.return_value = True
+    monkeypatch.setattr(review_router.duplicates, "guard_canonical_entry", lambda *_: None)
+    monkeypatch.setattr(review_router.duplicates, "require_coordination", lambda *_: None)
+    app.dependency_overrides[get_coordinated_db] = lambda: session
+    response = client.post("/api/v1/admin/duplicates/3/9/decision", json={
+        "action": "confirmed_same",
+        "reason": "reviewed source identity and dates",
+        "expected_a_revision": 4,
+        "expected_b_revision": 7,
+        "canonical_competition_id": 9,
+    })
+    assert response.status_code == 409
+    assert "deprecated" in response.json()["detail"].lower()
+    session.rollback.assert_called_once()
+    session.commit.assert_not_called()
+
+
+def test_duplicate_classify_forwards_contract_and_commits(monkeypatch, admin_api_client):
     client, admin = admin_api_client
     session = MagicMock(spec=Session)
     app.dependency_overrides[get_coordinated_db] = lambda: session
     observed = {}
-    event = SimpleNamespace(id=uuid4(), action=action)
-    def decide(db, **kwargs):
+    prior_event_id = uuid4()
+    event = SimpleNamespace(id=uuid4(), action="classified_same", pair_review_revision=2)
+    digest = "dup-assess-v1:" + "d" * 64
+
+    def classify(db, **kwargs):
         observed.update(db=db, **kwargs)
         return event
-    monkeypatch.setattr(review_router.duplicates, "decide", decide)
-    body = {
-        "action": action,
-        "reason": "reviewed source identity and dates",
+
+    monkeypatch.setattr(review_router.duplicates, "classify", classify)
+    response = client.post("/api/v1/admin/duplicates/3/9/classify", json={
+        "action": "classified_same",
+        "reason": "same edition and official target",
         "expected_a_revision": 4,
         "expected_b_revision": 7,
-    }
-    if canonical_id is not None:
-        body["canonical_competition_id"] = canonical_id
-    response = client.post("/api/v1/admin/duplicates/3/9/decision", json=body)
+        "expected_review_revision": 1,
+        "expected_classification_event_id": str(prior_event_id),
+        "assessment_digest": digest,
+    })
     assert response.status_code == 200
+    assert response.json() == {
+        "status": "recorded",
+        "event_id": str(event.id),
+        "action": "classified_same",
+        "pair_review_revision": 2,
+    }
     assert observed["admin"] is admin
-    assert observed["expected_a"] == 4 and observed["expected_b"] == 7
-    assert observed["canonical_id"] == canonical_id
+    assert observed["expected_a"] == 4
+    assert observed["expected_b"] == 7
+    assert observed["expected_review_revision"] == 1
+    assert observed["expected_classification_event_id"] == prior_event_id
+    assert observed["assessment_digest"] == digest
     session.commit.assert_called_once()
+    session.rollback.assert_not_called()
+
+
+def test_duplicate_consolidate_forwards_contract_and_commits(monkeypatch, admin_api_client):
+    client, admin = admin_api_client
+    session = MagicMock(spec=Session)
+    app.dependency_overrides[get_coordinated_db] = lambda: session
+    observed = {}
+    classification_id = uuid4()
+    event = SimpleNamespace(id=uuid4(), action="consolidated", pair_review_revision=3)
+    impact_token = "dup-impact-v1:" + "e" * 64
+
+    def consolidate(db, **kwargs):
+        observed.update(db=db, **kwargs)
+        return event
+
+    monkeypatch.setattr(review_router.duplicates, "consolidate", consolidate)
+    response = client.post("/api/v1/admin/duplicates/3/9/consolidate", json={
+        "survivor_competition_id": 9,
+        "reason": "keep published canonical entry",
+        "expected_a_revision": 4,
+        "expected_b_revision": 7,
+        "expected_review_revision": 2,
+        "classification_event_id": str(classification_id),
+        "impact_token": impact_token,
+    })
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "recorded",
+        "event_id": str(event.id),
+        "action": "consolidated",
+        "pair_review_revision": 3,
+    }
+    assert observed["admin"] is admin
+    assert observed["survivor_id"] == 9
+    assert observed["expected_a"] == 4
+    assert observed["expected_b"] == 7
+    assert observed["expected_review_revision"] == 2
+    assert observed["classification_event_id"] == classification_id
+    assert observed["impact_token"] == impact_token
+    session.commit.assert_called_once()
+    session.rollback.assert_not_called()
+
+
+def test_duplicate_mutation_maps_coordination_error_to_503(monkeypatch, admin_api_client):
+    client, _admin = admin_api_client
+    session = MagicMock(spec=Session)
+    app.dependency_overrides[get_coordinated_db] = lambda: session
+
+    def fail_coord(*_args, **_kwargs):
+        raise CoordinationError(Failure.TIMEOUT)
+
+    monkeypatch.setattr(review_router.duplicates, "classify", fail_coord)
+    response = client.post("/api/v1/admin/duplicates/3/9/classify", json={
+        "action": "classified_distinct",
+        "reason": "separate tracks",
+        "expected_a_revision": 4,
+        "expected_b_revision": 7,
+        "expected_review_revision": 0,
+        "assessment_digest": "dup-assess-v1:" + "f" * 64,
+    })
+    assert response.status_code == 503
+    assert response.json() == {"detail": Failure.TIMEOUT.value}
+    session.rollback.assert_called_once()
+    session.commit.assert_not_called()
 
 
 def test_duplicate_stale_conflict_rolls_back_without_retry(monkeypatch, admin_api_client):
@@ -504,15 +632,21 @@ def test_duplicate_stale_conflict_rolls_back_without_retry(monkeypatch, admin_ap
     session = MagicMock(spec=Session)
     app.dependency_overrides[get_coordinated_db] = lambda: session
     calls = []
+
     def stale(*_args, **_kwargs):
         calls.append(True)
         raise review_router.duplicates.DuplicateConflict(
             "one or both competition revisions are stale"
         )
-    monkeypatch.setattr(review_router.duplicates, "decide", stale)
-    response = client.post("/api/v1/admin/duplicates/3/9/decision", json={
-        "action": "confirmed_same", "reason": "same", "expected_a_revision": 4,
-        "expected_b_revision": 7, "canonical_competition_id": 9,
+
+    monkeypatch.setattr(review_router.duplicates, "classify", stale)
+    response = client.post("/api/v1/admin/duplicates/3/9/classify", json={
+        "action": "classified_same",
+        "reason": "same",
+        "expected_a_revision": 4,
+        "expected_b_revision": 7,
+        "expected_review_revision": 0,
+        "assessment_digest": "dup-assess-v1:" + "a" * 64,
     })
     assert response.status_code == 409
     assert calls == [True]
@@ -526,16 +660,37 @@ def test_duplicate_reversal_forwards_revisions_and_commits(monkeypatch, admin_ap
     app.dependency_overrides[get_coordinated_db] = lambda: session
     observed = {}
     event_id = uuid4()
-    event = SimpleNamespace(id=uuid4(), action="reversed")
+    event = SimpleNamespace(id=uuid4(), action="reversed", pair_review_revision=4)
+    impact_token = "dup-reversal-impact-v1:" + "1" * 64
+
     def reverse(db, **kwargs):
         observed.update(db=db, **kwargs)
         return event
+
     monkeypatch.setattr(review_router.duplicates, "reverse", reverse)
     response = client.post(f"/api/v1/admin/duplicates/events/{event_id}/reverse", json={
-        "reason": "restore separate listings", "expected_a_revision": 5,
+        "reason": "restore separate listings",
+        "expected_a_revision": 5,
         "expected_b_revision": 8,
+        "expected_review_revision": 3,
+        "impact_token": impact_token,
     })
     assert response.status_code == 200
+    assert response.json()["pair_review_revision"] == 4
     assert observed["event_id"] == event_id and observed["admin"] is admin
     assert observed["expected_a"] == 5 and observed["expected_b"] == 8
+    assert observed["expected_review_revision"] == 3
+    assert observed["impact_token"] == impact_token
     session.commit.assert_called_once()
+
+
+def test_duplicate_reversal_requires_impact_token(admin_api_client):
+    client, _admin = admin_api_client
+    event_id = uuid4()
+    response = client.post(f"/api/v1/admin/duplicates/events/{event_id}/reverse", json={
+        "reason": "restore separate listings",
+        "expected_a_revision": 5,
+        "expected_b_revision": 8,
+        "expected_review_revision": 3,
+    })
+    assert response.status_code == 422

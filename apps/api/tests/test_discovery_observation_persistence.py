@@ -142,7 +142,7 @@ def test_title_scope_is_required_before_database_access(monkeypatch):
         access={"allowed_hosts": ["example.test"]},
         use={"fields": ["description"]},
     )
-    monkeypatch.setattr(persistence, "authorize_source_operation", lambda *_args: source)
+    monkeypatch.setattr(persistence, "authorize_source_operation", lambda *_args, **_kw: source)
 
     class NoDatabaseSession:
         def get_bind(self):

@@ -142,7 +142,12 @@ def write_setup(monkeypatch):
     session.in_transaction.return_value = True
     session.dirty = session.deleted = session.new = set()
     competition = Competition(
-        id=7, title=None, revision=4, publication_state="published", is_published=True
+        id=7,
+        title=None,
+        revision=4,
+        assessment_revision=0,
+        publication_state="published",
+        is_published=True,
     )
     make_transient_to_detached(competition)
     session.scalar.return_value = competition
@@ -207,7 +212,7 @@ def test_failure_delegates_rollback_to_savepoint_without_increment(write_setup):
 
 def test_internal_helpers_require_context_before_queries_or_mutation():
     session = MagicMock(spec=Session)
-    competition = Competition(id=7, revision=1)
+    competition = Competition(id=7, revision=1, assessment_revision=0)
     evidence = FieldEvidence(field_name="title", observed_value={"title": "unsafe"})
     for call in (
         lambda: _apply_canonical_value(competition, evidence),
@@ -412,7 +417,11 @@ def test_complete_migration_graph_has_one_expected_linear_head():
     from alembic.script import ScriptDirectory
 
     script = ScriptDirectory(dir=str(directory.parent))
-    assert script.get_heads() == ["b730e45f8c31"]
+    heads = script.get_heads()
+    assert len(heads) == 1
+    assert heads == ["e7a41d8c2b93"]
+    assert script.get_revision("e7a41d8c2b93").down_revision == "c2f47a91d650"
+    assert script.get_revision("c2f47a91d650").down_revision == "b730e45f8c31"
     assert script.get_revision("b730e45f8c31").down_revision == "a619d34e7b20"
     assert script.get_revision("a619d34e7b20").down_revision == "f5a83b0d721c"
     assert script.get_revision("f5a83b0d721c").down_revision == "e4f72a9c610b"
@@ -748,8 +757,8 @@ def real_event_context(monkeypatch):
 
     with OfflineSession() as session:
         a = Competition(id=1, title="old", description="description", revision=0,
-                        publication_state="published", is_published=True)
-        b = Competition(id=2, title="other", revision=0)
+                        assessment_revision=0, publication_state="published", is_published=True)
+        b = Competition(id=2, title="other", revision=0, assessment_revision=0)
         for value in (a, b):
             make_transient_to_detached(value)
             session.add(value)
@@ -757,7 +766,13 @@ def real_event_context(monkeypatch):
         flushed = []
 
         def consume_validated_changes(s, context, instances):
+            from app.models import DuplicateAssessmentChange
+
             # AFTER security listener: in-memory SQL substitute, not persistence proof.
+            for value in list(s.new):
+                if isinstance(value, DuplicateAssessmentChange):
+                    flushed.append((value.competition_id, "assessment_change", value.new_version))
+                    s.expunge(value)
             for value in list(s.dirty):
                 for key, attr in inspect(value).attrs.items():
                     if attr.history.has_changes():
@@ -1048,6 +1063,7 @@ def test_new_approval_initial_insert_is_explicit(
             inserted.append((value, value.revision, value.publication_state, value.is_published))
             s.expunge(value)
             value.id = 50
+            value.assessment_revision = 0
             make_transient_to_detached(value)
             original_add(value)
             s.target = value

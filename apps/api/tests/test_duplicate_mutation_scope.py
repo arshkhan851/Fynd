@@ -1,6 +1,7 @@
-"""Offline contracts for the duplicate-only two-competition mutation scope."""
+"""Offline contracts for the duplicate-only two-competition mutation scope and v1 workflows."""
 
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -11,7 +12,8 @@ from sqlalchemy.orm.attributes import set_committed_value
 
 from app import competition_mutations as writes
 from app.competition_visibility import available_details, public_competition_visibility_predicate
-from app.models import Competition, DuplicateCandidate, DuplicateDecisionEvent
+from app.duplicate_detection.assessment import PolicyContext
+from app.models import Competition, DuplicateDecisionEvent
 from app.review import duplicates
 
 
@@ -30,6 +32,7 @@ def _session_pair(monkeypatch, *, revisions=(4, 9), ids=(2, 8), redirects=None, 
         row = Competition(
             id=competition_id,
             revision=revision,
+            assessment_revision=0,
             publication_state="unpublished",
             is_published=False,
             duplicate_of_id=(redirects or {}).get(competition_id),
@@ -46,13 +49,16 @@ def _session_pair(monkeypatch, *, revisions=(4, 9), ids=(2, 8), redirects=None, 
     def begin_nested():
         nonlocal nested
         nested = object()
-        snapshots = {row: (row.revision, row.duplicate_of_id) for row in rows}
+        snapshots = {
+            row: (row.revision, row.assessment_revision, row.duplicate_of_id) for row in rows
+        }
         try:
             yield nested
         except Exception:
             rollback["called"] = True
-            for row, (revision, duplicate_of_id) in snapshots.items():
+            for row, (revision, assessment_revision, duplicate_of_id) in snapshots.items():
                 set_committed_value(row, "revision", revision)
+                set_committed_value(row, "assessment_revision", assessment_revision)
                 set_committed_value(row, "duplicate_of_id", duplicate_of_id)
             callback = session.info.get("offline_savepoint_rollback")
             if callback:
@@ -88,6 +94,16 @@ def _session_pair(monkeypatch, *, revisions=(4, 9), ids=(2, 8), redirects=None, 
     return session, rows, rollback, captured
 
 
+def _coord_stub():
+    return SimpleNamespace(require_authorization_until=lambda _dt: None)
+
+
+def _ok_policy():
+    return PolicyContext(
+        eval_time=datetime(2027, 1, 1, tzinfo=UTC), registry=None, unavailable=False
+    )
+
+
 def test_pair_scope_locks_ascending_and_increments_both_once(monkeypatch):
     session, rows, _, captured = _session_pair(monkeypatch, ids=(8, 2), revisions=(9, 4))
 
@@ -103,6 +119,7 @@ def test_pair_scope_locks_ascending_and_increments_both_once(monkeypatch):
 
     assert "ORDER BY competitions.id" in captured["sql"]
     assert (rows[0].revision, rows[1].revision) == (5, 10)
+    assert (rows[0].assessment_revision, rows[1].assessment_revision) == (1, 1)
     assert rows[1].duplicate_of_id == 2
 
 
@@ -120,7 +137,7 @@ def test_pair_scope_rejects_invalid_membership_or_revisions(
     monkeypatch, ids, revisions, expected, message
 ):
     session_revisions = revisions if len(revisions) == 2 else (4, 9)
-    session, _, rollback, _ = _session_pair(monkeypatch, ids=(2, 8), revisions=session_revisions)
+    session, _, _rollback, _ = _session_pair(monkeypatch, ids=(2, 8), revisions=session_revisions)
     with pytest.raises(writes.CanonicalMutationError, match=message):
         with writes.canonical_write_pair(
             session,
@@ -144,6 +161,24 @@ def test_pair_scope_rejects_undeclared_canonical_field(monkeypatch):
             scope["competitions"][2].title = "unapproved edit"
     assert rollback["called"]
     assert (rows[0].revision, rows[1].revision) == (4, 9)
+
+
+def test_pair_scope_rejects_direct_assessment_revision_edit(monkeypatch):
+    session, rows, rollback, _ = _session_pair(monkeypatch)
+    with pytest.raises(
+        writes.CanonicalMutationError,
+        match="assessment_revision may only be changed by the internal helper",
+    ):
+        with writes.canonical_write_pair(
+            session,
+            (2, 8),
+            expected_revisions={2: 4, 8: 9},
+            operation="consolidate",
+            redirect_updates={8: 2},
+        ) as scope:
+            scope["competitions"][2].assessment_revision = 99
+    assert rollback["called"]
+    assert (rows[0].assessment_revision, rows[1].assessment_revision) == (0, 0)
 
 
 def test_pair_scope_rejects_chains_and_nested_scope(monkeypatch):
@@ -178,7 +213,6 @@ def test_pair_scope_rejects_chains_and_undeclared_redirect_change(monkeypatch):
         ):
             pass
 
-    # Start a clean session/context after the rejected preflight.
     session.expunge_all()
     session, rows, rollback, _ = _session_pair(monkeypatch)
     with pytest.raises(writes.CanonicalMutationError, match="declared redirect"):
@@ -213,7 +247,7 @@ def test_duplicate_migration_keeps_candidate_history_restrictive_and_downgrade_s
 
 
 def test_pair_scope_rolls_back_when_final_audit_flush_fails(monkeypatch):
-    session, rows, rollback, _ = _session_pair(
+    session, _rows, rollback, _ = _session_pair(
         monkeypatch, flush_error=RuntimeError("synthetic audit insertion failure")
     )
     with pytest.raises(RuntimeError, match="audit insertion failure"):
@@ -264,47 +298,61 @@ def test_pair_scope_rejects_missing_competition(monkeypatch):
     assert rollback["called"]
 
 
-@pytest.mark.parametrize(
-    ("action", "canonical_id", "review_state", "redirects"),
-    [
-        ("confirmed_same", 2, "confirmed_same", {8: 2}),
-        ("confirmed_distinct", None, "confirmed_distinct", {}),
-        ("consolidated", 2, "confirmed_same", {8: 2}),
-    ],
-)
-def test_duplicate_decision_service_records_supported_actions(
-    monkeypatch, action, canonical_id, review_state, redirects
-):
-    candidate = SimpleNamespace(review_state="pending")
+def test_legacy_combined_decide_is_deprecated_after_coordination(monkeypatch):
+    called = []
+    monkeypatch.setattr(duplicates, "guard_canonical_entry", lambda *_: called.append("guard"))
+    monkeypatch.setattr(duplicates, "require_coordination", lambda *_: called.append("coord"))
+    db = SimpleNamespace(in_transaction=lambda: True)
+    with pytest.raises(duplicates.DuplicateConflict, match="deprecated"):
+        duplicates.decide(db, a_id=2, b_id=8)
+    assert called == ["guard", "coord"]
+
+
+@pytest.mark.parametrize("action", ["classified_same", "classified_distinct"])
+def test_classify_records_event_without_changing_revisions_or_redirects(monkeypatch, action):
     admin = SimpleNamespace(id=uuid4())
-    db = SimpleNamespace(added=[], in_transaction=lambda: True)
-    db.add = db.added.append
-    monkeypatch.setattr(duplicates, "require_coordination", lambda *_: None)
-    monkeypatch.setattr(duplicates, "guard_canonical_entry", lambda *_: None)
-    monkeypatch.setattr(duplicates, "_candidate_for_update", lambda *_: candidate)
-    monkeypatch.setattr(duplicates, "_has_overlapping_same_decision", lambda *_: False)
-    monkeypatch.setattr("app.competition_changes.service.actor", lambda *_args, **_kwargs: admin)
-    captured = {}
+    comp_a = SimpleNamespace(id=2, revision=4, assessment_revision=1, duplicate_of_id=None)
+    comp_b = SimpleNamespace(id=8, revision=9, assessment_revision=2, duplicate_of_id=None)
+    pair = SimpleNamespace(
+        competition_a_id=2,
+        competition_b_id=8,
+        review_state="pending",
+        review_revision=0,
+        current_classification_event_id=None,
+        active_consolidation_event_id=None,
+    )
+    added = []
 
     @contextmanager
-    def pair_scope(_db, ids, *, expected_revisions, operation, redirect_updates):
-        captured.update(
-            ids=ids,
-            expected_revisions=expected_revisions,
-            operation=operation,
-            redirect_updates=redirect_updates,
-        )
-        comps = {
-            2: SimpleNamespace(id=2, duplicate_of_id=None, publication_state="published"),
-            8: SimpleNamespace(id=8, duplicate_of_id=None, publication_state="published"),
-        }
-        originals = {2: None, 8: None}
-        for source, target in redirect_updates.items():
-            comps[source].duplicate_of_id = target
-        yield {"competitions": comps, "original_redirects": originals}
+    def nested():
+        yield
 
-    monkeypatch.setattr(duplicates, "canonical_write_pair", pair_scope)
-    event = duplicates.decide(
+    db = SimpleNamespace(
+        in_transaction=lambda: True,
+        begin_nested=nested,
+        add=added.append,
+        flush=lambda: setattr(added[-1], "id", added[-1].id or uuid4()) if added else None,
+    )
+    monkeypatch.setattr(duplicates, "guard_canonical_entry", lambda *_: None)
+    monkeypatch.setattr(duplicates, "require_coordination", lambda *_: _coord_stub())
+    monkeypatch.setattr(duplicates, "_lock_pair", lambda *_a, **_k: (comp_a, comp_b))
+    monkeypatch.setattr(duplicates, "_lock_candidate", lambda *_a, **_k: pair)
+    monkeypatch.setattr("app.competition_changes.service.actor", lambda *_a, **_k: admin)
+    monkeypatch.setattr(
+        duplicates,
+        "build_pair_assessment",
+        lambda *_a, **_k: {
+            "assessment_complete": True,
+            "incomplete_reasons": [],
+            "assessment_digest": "dup-assess-v1:" + "a" * 64,
+            "assessment_revisions": {"a": 1, "b": 2},
+            "epoch_vector": [],
+            "valid_until": None,
+            "evaluated_at": "2027-01-01T00:00:00.000000Z",
+            "competitions": [],
+        },
+    )
+    event = duplicates.classify(
         db,
         a_id=2,
         b_id=8,
@@ -313,58 +361,101 @@ def test_duplicate_decision_service_records_supported_actions(
         reason="reviewed evidence and source identity",
         expected_a=4,
         expected_b=9,
-        canonical_id=canonical_id,
-    )
-    assert candidate.review_state == review_state
-    assert captured["ids"] == (2, 8)
-    assert captured["expected_revisions"] == {2: 4, 8: 9}
-    assert captured["redirect_updates"] == redirects
-    assert (
-        captured["operation"]
-        == {
-            "confirmed_same": "consolidate",
-            "confirmed_distinct": "confirm_distinct",
-            "consolidated": "consolidate",
-        }[action]
+        expected_review_revision=0,
+        expected_classification_event_id=None,
+        assessment_digest="dup-assess-v1:" + "a" * 64,
+        policy=_ok_policy(),
     )
     assert event.action == action
-    assert (event.resulting_a_revision, event.resulting_b_revision) == (5, 10)
-    assert db.added == [event]
+    assert event.event_schema_version == 1
+    assert event.pair_review_revision == 1
+    assert (event.resulting_a_revision, event.resulting_b_revision) == (4, 9)
+    assert (comp_a.revision, comp_b.revision) == (4, 9)
+    assert (comp_a.duplicate_of_id, comp_b.duplicate_of_id) == (None, None)
+    assert pair.review_revision == 1
+    assert pair.review_state == action
+    assert pair.current_classification_event_id == event.id
+    assert pair.active_consolidation_event_id is None
 
 
-def test_confirm_same_requires_canonical_selection(monkeypatch):
+def test_consolidate_requires_valid_token_and_preserves_published_survivor(monkeypatch):
     admin = SimpleNamespace(id=uuid4())
-    candidate = SimpleNamespace(review_state="pending")
-    db = SimpleNamespace(in_transaction=lambda: True)
-    monkeypatch.setattr(duplicates, "require_coordination", lambda *_: None)
+    cls_id = uuid4()
+    pair = SimpleNamespace(
+        competition_a_id=2,
+        competition_b_id=8,
+        review_state="classified_same",
+        review_revision=1,
+        current_classification_event_id=cls_id,
+        active_consolidation_event_id=None,
+    )
+    canonical = SimpleNamespace(
+        id=2,
+        revision=4,
+        assessment_revision=0,
+        duplicate_of_id=None,
+        publication_state="unpublished",
+    )
+    published_dup = SimpleNamespace(
+        id=8, revision=9, assessment_revision=0, duplicate_of_id=None, publication_state="published"
+    )
+    cls_event = SimpleNamespace(id=cls_id, action="classified_same", event_schema_version=1)
+    db = SimpleNamespace(in_transaction=lambda: True, get=lambda *_: cls_event)
     monkeypatch.setattr(duplicates, "guard_canonical_entry", lambda *_: None)
-    monkeypatch.setattr(duplicates, "_candidate_for_update", lambda *_: candidate)
-    monkeypatch.setattr("app.competition_changes.service.actor", lambda *_a, **_k: admin)
-    entered_scope = []
+    monkeypatch.setattr(duplicates, "require_coordination", lambda *_: _coord_stub())
+    monkeypatch.setattr(duplicates, "_lock_candidate", lambda *_a, **_k: pair)
+    monkeypatch.setattr(
+        duplicates, "evaluate_classification_validity", lambda *_a, **_k: (True, [])
+    )
     monkeypatch.setattr(
         duplicates,
-        "canonical_write_pair",
-        lambda *_a, **_k: entered_scope.append(True),
+        "build_pair_assessment",
+        lambda *_a, **_k: {
+            "assessment_complete": True,
+            "incomplete_reasons": [],
+            "assessment_digest": "dup-assess-v1:" + "b" * 64,
+            "valid_until": None,
+        },
     )
+    monkeypatch.setattr("app.competition_changes.service.actor", lambda *_a, **_k: admin)
 
-    with pytest.raises(duplicates.DuplicateConflict, match="select one member"):
-        duplicates.decide(
+    @contextmanager
+    def pair_scope(_db, *_args, **_kwargs):
+        yield {
+            "competitions": {2: canonical, 8: published_dup},
+            "original_redirects": {2: None, 8: None},
+        }
+
+    monkeypatch.setattr(duplicates, "canonical_write_pair", pair_scope)
+    with pytest.raises(duplicates.DuplicateConflict, match="select the published competition"):
+        duplicates.consolidate(
             db,
             a_id=2,
             b_id=8,
             admin=admin,
-            action="confirmed_same",
-            reason="same official event and organizer",
+            survivor_id=2,
+            reason="same official event",
             expected_a=4,
             expected_b=9,
+            expected_review_revision=1,
+            classification_event_id=cls_id,
+            impact_token="dup-impact-v1:" + "c" * 64,
+            policy=_ok_policy(),
         )
-    assert entered_scope == []
-    assert candidate.review_state == "pending"
+    assert pair.active_consolidation_event_id is None
 
 
-def test_confirm_same_redirects_one_of_two_published_records(monkeypatch):
+def test_consolidate_redirects_one_of_two_published_records(monkeypatch):
     admin = SimpleNamespace(id=uuid4())
-    candidate = SimpleNamespace(review_state="pending")
+    cls_id = uuid4()
+    pair = SimpleNamespace(
+        competition_a_id=2,
+        competition_b_id=8,
+        review_state="classified_same",
+        review_revision=1,
+        current_classification_event_id=cls_id,
+        active_consolidation_event_id=None,
+    )
     canonical = Competition(
         id=2, title="Canonical", publication_state="published", is_published=True
     )
@@ -372,12 +463,37 @@ def test_confirm_same_redirects_one_of_two_published_records(monkeypatch):
         id=8, title="Duplicate", publication_state="published", is_published=True
     )
     assert available_details(canonical) and available_details(duplicate)
-    db = SimpleNamespace(added=[], in_transaction=lambda: True)
-    db.add = db.added.append
-    monkeypatch.setattr(duplicates, "require_coordination", lambda *_: None)
+    cls_event = SimpleNamespace(id=cls_id, action="classified_same", event_schema_version=1)
+    added = []
+    db = SimpleNamespace(
+        added=added,
+        in_transaction=lambda: True,
+        get=lambda *_: cls_event,
+        add=added.append,
+        flush=lambda: setattr(added[-1], "id", added[-1].id or uuid4()) if added else None,
+    )
+    expected_token = "dup-impact-v1:" + "d" * 64
     monkeypatch.setattr(duplicates, "guard_canonical_entry", lambda *_: None)
-    monkeypatch.setattr(duplicates, "_candidate_for_update", lambda *_: candidate)
-    monkeypatch.setattr(duplicates, "_has_overlapping_same_decision", lambda *_: False)
+    monkeypatch.setattr(duplicates, "require_coordination", lambda *_: _coord_stub())
+    monkeypatch.setattr(duplicates, "_lock_candidate", lambda *_a, **_k: pair)
+    monkeypatch.setattr(
+        duplicates, "evaluate_classification_validity", lambda *_a, **_k: (True, [])
+    )
+    monkeypatch.setattr(
+        duplicates,
+        "build_pair_assessment",
+        lambda *_a, **_k: {
+            "assessment_complete": True,
+            "incomplete_reasons": [],
+            "assessment_digest": "dup-assess-v1:" + "b" * 64,
+            "valid_until": None,
+        },
+    )
+    monkeypatch.setattr(
+        duplicates,
+        "compute_consolidation_impact",
+        lambda *_a, **_k: {"token": expected_token, "snapshot": {"complete": True}},
+    )
     monkeypatch.setattr("app.competition_changes.service.actor", lambda *_a, **_k: admin)
     captured = {}
 
@@ -391,153 +507,66 @@ def test_confirm_same_redirects_one_of_two_published_records(monkeypatch):
         yield {"competitions": comps, "original_redirects": originals}
 
     monkeypatch.setattr(duplicates, "canonical_write_pair", pair_scope)
-    event = duplicates.decide(
+    event = duplicates.consolidate(
         db,
         a_id=2,
         b_id=8,
         admin=admin,
-        action="confirmed_same",
+        survivor_id=2,
         reason="same official event and organizer",
         expected_a=4,
         expected_b=9,
-        canonical_id=2,
+        expected_review_revision=1,
+        classification_event_id=cls_id,
+        impact_token=expected_token,
+        policy=_ok_policy(),
     )
     assert captured == {"operation": "consolidate", "redirects": {8: 2}}
-    assert candidate.review_state == "confirmed_same"
+    assert pair.review_state == "consolidated"
+    assert pair.review_revision == 2
+    assert pair.current_classification_event_id == cls_id
+    assert pair.active_consolidation_event_id == event.id
     assert duplicate.duplicate_of_id == canonical.id
     assert available_details(canonical)
     assert not available_details(duplicate)
-    assert event.action == "confirmed_same"
+    assert event.redirect_transition == {
+        "source_id": 8,
+        "survivor_id": 2,
+        "before_source_target": None,
+        "after_source_target": 2,
+        "before_survivor_target": None,
+        "after_survivor_target": None,
+    }
     assert "duplicate_of_id IS NULL" in str(public_competition_visibility_predicate().compile())
 
 
-def test_confirm_same_preserves_visibility_by_requiring_published_survivor(monkeypatch):
-    admin = SimpleNamespace(id=uuid4())
-    candidate = SimpleNamespace(review_state="pending")
-    canonical = SimpleNamespace(id=2, duplicate_of_id=None, publication_state="unpublished")
-    published_duplicate = SimpleNamespace(id=8, duplicate_of_id=None, publication_state="published")
-    db = SimpleNamespace(in_transaction=lambda: True)
-    monkeypatch.setattr(duplicates, "require_coordination", lambda *_: None)
-    monkeypatch.setattr(duplicates, "guard_canonical_entry", lambda *_: None)
-    monkeypatch.setattr(duplicates, "_candidate_for_update", lambda *_: candidate)
-    monkeypatch.setattr(duplicates, "_has_overlapping_same_decision", lambda *_: False)
-    monkeypatch.setattr("app.competition_changes.service.actor", lambda *_a, **_k: admin)
-
-    @contextmanager
-    def pair_scope(_db, *_args, **_kwargs):
-        yield {
-            "competitions": {2: canonical, 8: published_duplicate},
-            "original_redirects": {2: None, 8: None},
-        }
-
-    monkeypatch.setattr(duplicates, "canonical_write_pair", pair_scope)
-    with pytest.raises(duplicates.DuplicateConflict, match="select the published competition"):
-        duplicates.decide(
-            db,
-            a_id=2,
-            b_id=8,
-            admin=admin,
-            action="confirmed_same",
-            reason="same official event and organizer",
-            expected_a=4,
-            expected_b=9,
-            canonical_id=2,
-        )
-    assert candidate.review_state == "pending"
-    assert published_duplicate.duplicate_of_id is None
-
-
-def test_confirm_same_returns_stale_revision_conflict(monkeypatch):
-    admin = SimpleNamespace(id=uuid4())
-    monkeypatch.setattr(duplicates, "guard_canonical_entry", lambda *_: None)
-    monkeypatch.setattr(duplicates, "_has_overlapping_same_decision", lambda *_: False)
-    monkeypatch.setattr("app.competition_changes.service.actor", lambda *_a, **_k: admin)
-
-    @contextmanager
-    def stale_scope(*_args, **_kwargs):
-        raise writes.CanonicalMutationError("one or both competition revisions are stale")
-        yield  # pragma: no cover
-
-    monkeypatch.setattr(duplicates, "canonical_write_pair", stale_scope)
-    monkeypatch.setattr(duplicates, "require_coordination", lambda *_: None)
-    with pytest.raises(duplicates.DuplicateConflict, match="revisions are stale"):
-        duplicates.decide(
-            SimpleNamespace(in_transaction=lambda: True),
-            a_id=2,
-            b_id=8,
-            admin=admin,
-            action="confirmed_same",
-            reason="same official event and organizer",
-            expected_a=4,
-            expected_b=9,
-            canonical_id=2,
-        )
-
-
-def test_confirm_same_audit_flush_failure_rolls_back_candidate_and_pair(monkeypatch):
-    session, rows, rollback, _ = _session_pair(
-        monkeypatch, flush_error=RuntimeError("synthetic audit event insert failure")
-    )
-    for row in rows:
-        set_committed_value(row, "publication_state", "published")
-        set_committed_value(row, "is_published", True)
-    candidate = DuplicateCandidate(
-        competition_a_id=2,
-        competition_b_id=8,
-        score="0.990",
-        matching_signals={"official_domain": True},
-        algorithm_version="offline-test",
-        review_state="pending",
-    )
-    make_transient_to_detached(candidate)
-    session.add(candidate)
-    session.info["offline_savepoint_rollback"] = lambda: [
-        set_committed_value(candidate, "review_state", "pending"),
-        set_committed_value(candidate, "reviewed_at", None),
-        set_committed_value(candidate, "review_note", None),
-    ]
-
-    def scalar(statement):
-        if statement.column_descriptions[0]["entity"] is DuplicateCandidate:
-            return candidate
-        return None
-
-    monkeypatch.setattr(session, "scalar", scalar)
-    monkeypatch.setattr(duplicates, "_has_overlapping_same_decision", lambda *_args: False)
-    monkeypatch.setattr(
-        "app.competition_changes.service.actor",
-        lambda *_args, **_kwargs: SimpleNamespace(id=uuid4()),
-    )
-    with pytest.raises(RuntimeError, match="audit event insert failure"):
-        duplicates.decide(
-            session,
-            a_id=2,
-            b_id=8,
-            admin=SimpleNamespace(id=uuid4()),
-            action="confirmed_same",
-            reason="same official event and organizer",
-            expected_a=4,
-            expected_b=9,
-            canonical_id=2,
-        )
-    assert rollback["called"]
-    assert candidate.review_state == "pending"
-    assert candidate.reviewed_at is None and candidate.review_note is None
-    assert (rows[0].revision, rows[1].revision) == (4, 9)
-    assert rows[1].duplicate_of_id is None
-    assert not session.new
-
-
-def test_duplicate_reversal_records_append_only_reversal(monkeypatch):
+def test_duplicate_reversal_requires_impact_token_and_records_v1_reversal(monkeypatch):
     admin = SimpleNamespace(id=uuid4())
     event_id = uuid4()
     original = SimpleNamespace(
         id=event_id,
-        action="confirmed_same",
+        action="consolidated",
+        event_schema_version=1,
         competition_a_id=2,
         competition_b_id=8,
         resulting_a_revision=5,
         resulting_b_revision=10,
+        redirect_transition={
+            "source_id": 8,
+            "survivor_id": 2,
+            "before_source_target": None,
+            "after_source_target": 2,
+            "before_survivor_target": None,
+            "after_survivor_target": None,
+        },
+    )
+    pair = SimpleNamespace(
+        competition_a_id=2,
+        competition_b_id=8,
+        review_state="consolidated",
+        review_revision=2,
+        current_classification_event_id=uuid4(),
+        active_consolidation_event_id=event_id,
     )
     source = Competition(id=8, revision=10, duplicate_of_id=2)
     target = Competition(id=2, revision=5, duplicate_of_id=None)
@@ -546,11 +575,12 @@ def test_duplicate_reversal_records_append_only_reversal(monkeypatch):
         set_committed_value(competition, "publication_state", "published")
         set_committed_value(competition, "is_published", True)
     assert not available_details(source)
-    db = SimpleNamespace(added=[], in_transaction=lambda: True)
+    added = []
+    db = SimpleNamespace(added=added, in_transaction=lambda: True)
     db.get = lambda *_: original
-    db.add = db.added.append
+    db.add = added.append
+    db.flush = lambda: setattr(added[-1], "id", added[-1].id or uuid4()) if added else None
     db.scalars = lambda *_: _Rows([target, source])
-    monkeypatch.setattr(duplicates, "require_coordination", lambda *_: None)
 
     def scalar(statement):
         entity = statement.column_descriptions[0]["entity"]
@@ -563,7 +593,15 @@ def test_duplicate_reversal_records_append_only_reversal(monkeypatch):
         return None
 
     db.scalar = scalar
+    expected_token = "dup-reversal-impact-v1:" + "e" * 64
     monkeypatch.setattr(duplicates, "guard_canonical_entry", lambda *_: None)
+    monkeypatch.setattr(duplicates, "require_coordination", lambda *_: _coord_stub())
+    monkeypatch.setattr(duplicates, "_lock_candidate", lambda *_a, **_k: pair)
+    monkeypatch.setattr(
+        duplicates,
+        "compute_reversal_impact",
+        lambda *_a, **_k: {"token": expected_token, "snapshot": {"complete": True}},
+    )
     monkeypatch.setattr("app.competition_changes.service.actor", lambda *_args, **_kwargs: admin)
     captured = {}
 
@@ -583,6 +621,16 @@ def test_duplicate_reversal_records_append_only_reversal(monkeypatch):
         }
 
     monkeypatch.setattr(duplicates, "canonical_write_pair", pair_scope)
+    with pytest.raises(duplicates.DuplicateConflict, match="dup-reversal-impact-v1"):
+        duplicates.reverse(
+            db,
+            event_id=event_id,
+            admin=admin,
+            reason="missing token",
+            expected_a=5,
+            expected_b=10,
+        )
+
     reversal = duplicates.reverse(
         db,
         event_id=event_id,
@@ -590,6 +638,8 @@ def test_duplicate_reversal_records_append_only_reversal(monkeypatch):
         reason="reversing the prior consolidation",
         expected_a=5,
         expected_b=10,
+        expected_review_revision=2,
+        impact_token=expected_token,
     )
     assert captured == {
         "ids": (2, 8),
@@ -598,6 +648,10 @@ def test_duplicate_reversal_records_append_only_reversal(monkeypatch):
         "updates": {8: None},
     }
     assert reversal.action == "reversed"
+    assert reversal.event_schema_version == 1
+    assert reversal.pair_review_revision == 3
     assert reversal.consolidation_event_id == event_id
-    assert db.added == [reversal]
+    assert pair.active_consolidation_event_id is None
+    assert pair.current_classification_event_id is None
+    assert pair.review_state == "reversed"
     assert available_details(source)

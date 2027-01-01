@@ -37,6 +37,7 @@ QA_MODULES = (
 )
 PIPELINE_MODULE = "tests/test_pipeline_postgres.py"
 COORDINATION_MODULE = "tests/test_competition_coordination_postgres.py"
+DUPLICATES_MODULE = "tests/test_duplicate_detection_v1_postgres.py"
 REVIEW_MODULES = (
     "tests/test_review.py",
     "tests/test_review_service_stage3.py",
@@ -47,6 +48,7 @@ ALLOWED_TEST_MODULES = (
     *QA_MODULES,
     PIPELINE_MODULE,
     COORDINATION_MODULE,
+    DUPLICATES_MODULE,
     *REVIEW_MODULES,
     CHANGE_CONCURRENCY_MODULE,
 )
@@ -56,6 +58,7 @@ SUITES = {
     "browser": (),
     "pipeline": (PIPELINE_MODULE,),
     "coordination": (COORDINATION_MODULE,),
+    "duplicates": (DUPLICATES_MODULE,),
     "review": REVIEW_MODULES,
     "changes": (CHANGE_CONCURRENCY_MODULE,),
 }

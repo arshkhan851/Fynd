@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.auth.models import User, UserSession
 from app.auth.service import _hash_token
-from app.database import get_coordinated_db, get_db
+from app.database import get_coordinated_db, get_db, get_duplicate_review_db
 
 
 def get_current_user(
@@ -75,3 +75,11 @@ def require_coordinated_admin(
     current_user: Annotated[User, Depends(get_coordinated_current_user)],
 ) -> User:
     return require_admin(current_user)
+
+
+def require_duplicate_review_admin(
+    db: Annotated[Session, Depends(get_duplicate_review_db)],
+    session_token: Annotated[str | None, Cookie(alias="fynd_session")] = None,
+) -> User:
+    """Authenticate inside the same preconfigured snapshot used by duplicate GETs."""
+    return require_admin(get_current_user(db, session_token))

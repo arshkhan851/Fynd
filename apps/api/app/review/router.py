@@ -4,15 +4,22 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.auth.dependencies import require_admin, require_coordinated_admin
+from app.auth.dependencies import (
+    require_admin,
+    require_coordinated_admin,
+    require_duplicate_review_admin,
+)
 from app.auth.models import User
 from app.competition_changes import service as change_service
-from app.database import get_coordinated_db, get_db
+from app.competition_coordination import CoordinationError
+from app.database import get_coordinated_db, get_db, get_duplicate_review_db
 from app.discovery.registry import RegistryError
 from app.models import Competition, CompetitionSource, EvidenceReviewEvent, FieldEvidence
 from app.review import discovery_lifecycle, duplicates
 from app.review.discovery_lifecycle import DiscoveryDecision
 from app.review.schemas import (
+    DuplicateClassificationRequest,
+    DuplicateConsolidationRequest,
     DuplicateDecisionRequest,
     DuplicateReversalRequest,
     EvidenceAcceptanceRequest,
@@ -35,8 +42,8 @@ duplicate_router = APIRouter(prefix="/admin/duplicates", tags=["admin-duplicate-
 
 @duplicate_router.get("")
 def list_duplicate_candidates(
-    db: Annotated[Session, Depends(get_db)],
-    _admin: Annotated[User, Depends(require_admin)],
+    db: Annotated[Session, Depends(get_duplicate_review_db)],
+    _admin: Annotated[User, Depends(require_duplicate_review_admin)],
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ):
@@ -47,13 +54,105 @@ def list_duplicate_candidates(
 def get_duplicate_candidate(
     a_id: Annotated[int, Path(ge=1)],
     b_id: Annotated[int, Path(ge=1)],
-    db: Annotated[Session, Depends(get_db)],
-    _admin: Annotated[User, Depends(require_admin)],
+    db: Annotated[Session, Depends(get_duplicate_review_db)],
+    _admin: Annotated[User, Depends(require_duplicate_review_admin)],
 ):
     try:
         return duplicates.candidate_detail(db, a_id=a_id, b_id=b_id)
     except duplicates.DuplicateConflict as exc:
         raise HTTPException(404, str(exc)) from None
+
+
+@duplicate_router.post("/{a_id}/{b_id}/classify")
+def classify_duplicate_candidate(
+    a_id: Annotated[int, Path(ge=1)],
+    b_id: Annotated[int, Path(ge=1)],
+    payload: DuplicateClassificationRequest,
+    db: Annotated[Session, Depends(get_coordinated_db)],
+    admin: Annotated[User, Depends(require_coordinated_admin)],
+):
+    try:
+        event = duplicates.classify(
+            db,
+            a_id=a_id,
+            b_id=b_id,
+            admin=admin,
+            action=payload.action,
+            reason=payload.reason,
+            expected_a=payload.expected_a_revision,
+            expected_b=payload.expected_b_revision,
+            expected_review_revision=payload.expected_review_revision,
+            expected_classification_event_id=payload.expected_classification_event_id,
+            assessment_digest=payload.assessment_digest,
+        )
+        db.commit()
+        return {
+            "status": "recorded",
+            "event_id": event.id,
+            "action": event.action,
+            "pair_review_revision": event.pair_review_revision,
+        }
+    except CoordinationError as exc:
+        db.rollback()
+        raise HTTPException(503, exc.category.value) from None
+    except duplicates.DuplicateConflict as exc:
+        db.rollback()
+        raise HTTPException(409, str(exc)) from None
+    except change_service.ChangeForbidden:
+        db.rollback()
+        raise HTTPException(403, "Active administrator access is required") from None
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(422, str(exc)) from None
+    except Exception:
+        db.rollback()
+        raise HTTPException(503, "Duplicate classification could not be recorded") from None
+
+
+@duplicate_router.post("/{a_id}/{b_id}/consolidate")
+def consolidate_duplicate_candidate(
+    a_id: Annotated[int, Path(ge=1)],
+    b_id: Annotated[int, Path(ge=1)],
+    payload: DuplicateConsolidationRequest,
+    db: Annotated[Session, Depends(get_coordinated_db)],
+    admin: Annotated[User, Depends(require_coordinated_admin)],
+):
+    try:
+        event = duplicates.consolidate(
+            db,
+            a_id=a_id,
+            b_id=b_id,
+            admin=admin,
+            survivor_id=payload.survivor_competition_id,
+            reason=payload.reason,
+            expected_a=payload.expected_a_revision,
+            expected_b=payload.expected_b_revision,
+            expected_review_revision=payload.expected_review_revision,
+            classification_event_id=payload.classification_event_id,
+            impact_token=payload.impact_token,
+        )
+        db.commit()
+        return {
+            "status": "recorded",
+            "event_id": event.id,
+            "action": event.action,
+            "pair_review_revision": event.pair_review_revision,
+        }
+    except CoordinationError as exc:
+        db.rollback()
+        raise HTTPException(503, exc.category.value) from None
+    except duplicates.DuplicateConflict as exc:
+        db.rollback()
+        raise HTTPException(409, str(exc)) from None
+    except change_service.ChangeForbidden:
+        db.rollback()
+        raise HTTPException(403, "Active administrator access is required") from None
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(422, str(exc)) from None
+    except Exception:
+        db.rollback()
+        raise HTTPException(503, "Duplicate consolidation could not be recorded") from None
 
 
 @duplicate_router.post("/{a_id}/{b_id}/decision")
@@ -78,6 +177,9 @@ def decide_duplicate_candidate(
         )
         db.commit()
         return {"status": "recorded", "event_id": event.id, "action": event.action}
+    except CoordinationError as exc:
+        db.rollback()
+        raise HTTPException(503, exc.category.value) from None
     except duplicates.DuplicateConflict as exc:
         db.rollback()
         raise HTTPException(409, str(exc)) from None
@@ -113,9 +215,19 @@ def reverse_duplicate_consolidation(
             reason=payload.reason,
             expected_a=payload.expected_a_revision,
             expected_b=payload.expected_b_revision,
+            expected_review_revision=payload.expected_review_revision,
+            impact_token=payload.impact_token,
         )
         db.commit()
-        return {"status": "recorded", "event_id": event.id, "action": event.action}
+        return {
+            "status": "recorded",
+            "event_id": event.id,
+            "action": event.action,
+            "pair_review_revision": event.pair_review_revision,
+        }
+    except CoordinationError as exc:
+        db.rollback()
+        raise HTTPException(503, exc.category.value) from None
     except duplicates.DuplicateConflict as exc:
         db.rollback()
         raise HTTPException(409, str(exc)) from None

@@ -47,6 +47,14 @@ def get_db() -> Generator[Session, None, None]:
         yield session
 
 
+def get_duplicate_review_db() -> Generator[Session, None, None]:
+    """Shared by duplicate GET authentication and handler; never a writer Session."""
+    from app.duplicate_detection.read_session import duplicate_read_session
+
+    with duplicate_read_session(engine) as session:
+        yield session
+
+
 def get_coordinated_db() -> Generator[Session, None, None]:
     """Opt-in mutation dependency; endpoint owns commit, scope exit closes leftovers.
 

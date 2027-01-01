@@ -5,6 +5,7 @@ Direct external commits appear ONLY in the explicitly unsupported-path test.
 """
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from threading import Event
 from time import monotonic, sleep
 
@@ -39,6 +40,93 @@ def available(engine):
     with engine.connect() as observer:
         return observer.execute(text("SELECT pg_try_advisory_xact_lock(:a, :b)"),
                                 {"a": GATE_NAMESPACE, "b": GATE_RESOURCE}).scalar_one()
+
+
+def test_precommit_check_survives_joined_session_close_and_savepoint_rollback(pg_engine):
+    calls = []
+    with pg_engine.connect() as connection:
+        handle = begin_connection(connection)
+        with handle.session() as session:
+            handle.add_precommit_check(lambda: calls.append("physical-root"))
+            with session.begin_nested() as savepoint:
+                session.execute(text("SELECT 1"))
+                savepoint.rollback()
+            session.commit()
+        assert calls == []
+        assert handle.root.is_active and not available(pg_engine)
+        handle.commit()
+        assert calls == ["physical-root"]
+        replacement = begin_connection(connection)
+        replacement.commit()
+        assert calls == ["physical-root"]
+    assert available(pg_engine)
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_expired_authorization_blocks_physical_commit_until_owner_rollback(pg_engine, external):
+    with pg_engine.connect() as connection, Session(pg_engine) as session:
+        handle = begin_connection(connection) if external else enroll_session(session)
+        handle.require_authorization_until(datetime.now(UTC) - timedelta(seconds=1))
+        owner = handle if external else session
+        with pytest.raises(CoordinationError, match=Failure.AUTHORIZATION_EXPIRED):
+            owner.commit()
+        assert handle.root.is_active and not available(pg_engine)
+        owner.rollback()
+    assert available(pg_engine)
+
+
+def test_root_preconditions_do_not_run_on_candidate_savepoint_commit(pg_engine):
+    calls = []
+    with Session(pg_engine) as session:
+        handle = enroll_session(session)
+        handle.add_precommit_check(lambda: calls.append("checked"))
+        with session.begin_nested():
+            session.execute(text("SELECT 1"))
+        assert calls == []
+        session.commit()
+        assert calls == ["checked"]
+
+
+def test_duplicate_read_snapshot_is_ungated_readonly_and_pool_settings_reset(pg_engine):
+    from sqlalchemy.exc import DBAPIError
+
+    from app.duplicate_detection.read_session import duplicate_read_session
+
+    with Session(pg_engine) as writer:
+        enroll_session(writer)
+        with duplicate_read_session(pg_engine) as reader:
+            assert reader.scalar(text("SHOW transaction_isolation")) == "repeatable read"
+            assert reader.scalar(text("SHOW transaction_read_only")) == "on"
+            assert not available(pg_engine)  # Reader has not needed the writer's gate.
+            with pytest.raises(DBAPIError) as failure:
+                reader.execute(text("DELETE FROM duplicate_candidates WHERE false"))
+            assert failure.value.orig.sqlstate == "25006"
+        writer.rollback()
+    with pg_engine.connect() as ordinary:
+        assert ordinary.scalar(text("SHOW transaction_isolation")) == "read committed"
+        assert ordinary.scalar(text("SHOW transaction_read_only")) == "off"
+
+
+def test_duplicate_read_snapshot_does_not_observe_concurrent_committed_insert(pg_engine):
+    from uuid import uuid4
+
+    from app.duplicate_detection.read_session import duplicate_read_session
+
+    # A separately committed probe is isolated to this guarded disposable database.
+    name = "duplicate_snapshot_" + uuid4().hex
+    with pg_engine.begin() as setup:
+        setup.execute(text(f"CREATE TABLE {name} (id integer PRIMARY KEY)"))
+    try:
+        with duplicate_read_session(pg_engine) as reader:
+            assert reader.scalar(text(f"SELECT count(*) FROM {name}")) == 0
+            with pg_engine.begin() as writer:
+                writer.execute(text(f"INSERT INTO {name} VALUES (1)"))
+            assert reader.scalar(text(f"SELECT count(*) FROM {name}")) == 0
+        with duplicate_read_session(pg_engine) as reader:
+            assert reader.scalar(text(f"SELECT count(*) FROM {name}")) == 1
+    finally:
+        with pg_engine.begin() as cleanup:
+            cleanup.execute(text(f"DROP TABLE {name}"))
 
 
 @pytest.mark.parametrize("finish", ["commit", "rollback"])
@@ -377,8 +465,10 @@ def test_discovery_and_review_writers_serialize_and_reuse_enrollment(pg_engine, 
         access={"allowed_hosts": ["example.test"]},
         use={"fields": ["title"]},
     )
-    monkeypatch.setattr(persistence, "authorize_source_operation", lambda *a: source_record)
-    monkeypatch.setattr(review_service, "authorize_source_operation", lambda *a: source_record)
+    monkeypatch.setattr(persistence, "authorize_source_operation", lambda *a, **kw: source_record)
+    monkeypatch.setattr(
+        review_service, "authorize_source_operation", lambda *a, **kw: source_record
+    )
 
     with SessionLocal() as seed:
         enroll_session(seed)
@@ -485,9 +575,17 @@ def test_discovery_and_review_writers_serialize_and_reuse_enrollment(pg_engine, 
             cleanup.execute(
                 delete(CompetitionSource).where(CompetitionSource.competition_id == comp_id)
             )
-            cleanup.execute(delete(Competition).where(Competition.id == comp_id))
-            cleanup.execute(delete(SourcePublisher).where(SourcePublisher.name == source_id))
-            cleanup.execute(delete(User).where(User.id == reviewer_id))
+            has_audit = cleanup.scalar(
+                text(
+                    "SELECT EXISTS (SELECT 1 FROM duplicate_assessment_changes "
+                    "WHERE competition_id = :cid)"
+                ),
+                {"cid": comp_id},
+            )
+            if not has_audit:
+                cleanup.execute(delete(Competition).where(Competition.id == comp_id))
+                cleanup.execute(delete(SourcePublisher).where(SourcePublisher.name == source_id))
+                cleanup.execute(delete(User).where(User.id == reviewer_id))
 
 
 def test_fresh_session_persist_candidates_commits_and_releases_gate(pg_engine, monkeypatch):
@@ -510,7 +608,7 @@ def test_fresh_session_persist_candidates_commits_and_releases_gate(pg_engine, m
         access={"allowed_hosts": ["example.test"]},
         use={"fields": ["title"]},
     )
-    monkeypatch.setattr(persistence, "authorize_source_operation", lambda *a: source_record)
+    monkeypatch.setattr(persistence, "authorize_source_operation", lambda *a, **kw: source_record)
     comp_id = None
     try:
         with SessionLocal() as fresh:
@@ -559,7 +657,7 @@ def test_persist_candidates_rejects_unregistered_active_pg_transaction(pg_engine
         access={"allowed_hosts": ["example.test"]},
         use={"fields": ["title"]},
     )
-    monkeypatch.setattr(persistence, "authorize_source_operation", lambda *a: source_record)
+    monkeypatch.setattr(persistence, "authorize_source_operation", lambda *a, **kw: source_record)
     with SessionLocal() as session:
         session.execute(text("SELECT 1"))
         root = session.get_transaction()

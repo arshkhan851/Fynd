@@ -14,6 +14,7 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Identity,
     Index,
+    Integer,
     Numeric,
     String,
     Text,
@@ -80,6 +81,10 @@ class Competition(Base):
             "OR event_ends_on >= event_starts_on",
             name="ck_competitions_event_date_order",
         ),
+        CheckConstraint(
+            "assessment_revision >= 0",
+            name="ck_competitions_assessment_revision",
+        ),
         Index("ix_competitions_event_starts_at", "event_starts_at"),
         Index("ix_competitions_event_starts_on", "event_starts_on"),
         Index("ix_competitions_event_ends_at", "event_ends_at"),
@@ -99,6 +104,9 @@ class Competition(Base):
         server_default="unpublished"
     )
     revision: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    assessment_revision: Mapped[int] = mapped_column(
         BigInteger, nullable=False, default=0, server_default=text("0")
     )
     duplicate_of_id: Mapped[int | None] = mapped_column(
@@ -855,6 +863,127 @@ class DiscoveryScheduleState(Base):
     failure_category: Mapped[str | None] = mapped_column(String(32))
 
 
+class DuplicateAuthorizationEpoch(Base):
+    __tablename__ = "duplicate_authorization_epochs"
+    __table_args__ = (
+        CheckConstraint(
+            "authority_kind IN ('registry', 'approved_submission', 'canonical_change')",
+            name="ck_dup_auth_epoch_kind",
+        ),
+        CheckConstraint("length(trim(authority_id)) > 0", name="ck_dup_auth_epoch_id"),
+        CheckConstraint("length(trim(field_name)) > 0", name="ck_dup_auth_epoch_field"),
+        CheckConstraint("revision >= 0", name="ck_dup_auth_epoch_revision"),
+        CheckConstraint(
+            "jsonb_typeof(policy_basis) = 'object'",
+            name="ck_dup_auth_epoch_basis_object",
+        ),
+        CheckConstraint(
+            "policy_digest ~ '^[0-9a-f]{64}$'",
+            name="ck_dup_auth_epoch_digest",
+        ),
+        CheckConstraint(
+            "(field_name <> '__registry__' "
+            "OR (authority_kind = 'registry' AND authority_id = 'global')) "
+            "AND (field_name <> '__source__' OR authority_kind <> 'canonical_change')",
+            name="ck_dup_auth_epoch_sentinels",
+        ),
+    )
+
+    authority_kind: Mapped[str] = mapped_column(String(24), primary_key=True)
+    authority_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    field_name: Mapped[str] = mapped_column(Text, primary_key=True)
+    revision: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    policy_basis: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    policy_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    valid_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class DuplicateAssessmentChange(Base):
+    __tablename__ = "duplicate_assessment_changes"
+    __table_args__ = (
+        CheckConstraint(
+            "(competition_id IS NOT NULL AND authority_kind IS NULL "
+            "AND authority_id IS NULL AND field_name IS NULL) OR "
+            "(competition_id IS NULL AND authority_kind IS NOT NULL "
+            "AND authority_id IS NOT NULL AND field_name IS NOT NULL)",
+            name="ck_dup_assessment_changes_subject",
+        ),
+        CheckConstraint("new_version > 0", name="ck_dup_assessment_changes_version"),
+        CheckConstraint(
+            "length(trim(reason_code)) BETWEEN 1 AND 64",
+            name="ck_dup_assessment_changes_reason",
+        ),
+        CheckConstraint(
+            "before_value IS NULL OR jsonb_typeof(before_value) = 'object'",
+            name="ck_dup_assessment_changes_before_obj",
+        ),
+        CheckConstraint(
+            "after_value IS NULL OR jsonb_typeof(after_value) = 'object'",
+            name="ck_dup_assessment_changes_after_obj",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(provenance) = 'object'",
+            name="ck_dup_assessment_changes_prov_obj",
+        ),
+        CheckConstraint(
+            "octet_length(coalesce(before_value::text, '')) "
+            "+ octet_length(coalesce(after_value::text, '')) "
+            "+ octet_length(provenance::text) <= 1048576",
+            name="ck_dup_assessment_changes_size",
+        ),
+        ForeignKeyConstraint(
+            ["authority_kind", "authority_id", "field_name"],
+            [
+                "duplicate_authorization_epochs.authority_kind",
+                "duplicate_authorization_epochs.authority_id",
+                "duplicate_authorization_epochs.field_name",
+            ],
+            ondelete="RESTRICT",
+            name="fk_dup_assessment_changes_epoch",
+        ),
+        Index(
+            "uq_dup_assessment_change_comp_ver",
+            "competition_id",
+            "new_version",
+            unique=True,
+            postgresql_where=text("competition_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_dup_assessment_change_epoch_ver",
+            "authority_kind",
+            "authority_id",
+            "field_name",
+            "new_version",
+            unique=True,
+            postgresql_where=text("authority_kind IS NOT NULL"),
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    competition_id: Mapped[int | None] = mapped_column(
+        ForeignKey("competitions.id", ondelete="RESTRICT")
+    )
+    authority_kind: Mapped[str | None] = mapped_column(String(24))
+    authority_id: Mapped[str | None] = mapped_column(Text)
+    field_name: Mapped[str | None] = mapped_column(Text)
+    new_version: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    reason_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    before_value: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+    after_value: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+    provenance: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    actor_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
 class DuplicateCandidate(Base):
     __tablename__ = "duplicate_candidates"
     __table_args__ = (
@@ -865,10 +994,47 @@ class DuplicateCandidate(Base):
             "score >= 0 AND score <= 1", name="ck_duplicate_candidates_score_range"
         ),
         CheckConstraint(
-            "review_state IN ('pending', 'confirmed_same', 'confirmed_distinct', 'deferred')",
+            "review_state IN ('pending', 'confirmed_same', 'confirmed_distinct', 'deferred', "
+            "'classified_same', 'classified_distinct', 'consolidated', 'reversed')",
             name="ck_duplicate_candidates_review_state",
         ),
+        CheckConstraint("review_revision >= 0", name="ck_duplicate_candidates_review_revision"),
+        ForeignKeyConstraint(
+            ["current_classification_event_id", "competition_a_id", "competition_b_id"],
+            [
+                "duplicate_decision_events.id",
+                "duplicate_decision_events.candidate_a_id",
+                "duplicate_decision_events.candidate_b_id",
+            ],
+            ondelete="RESTRICT",
+            name="fk_dup_cand_current_class_event",
+            use_alter=True,
+        ),
+        ForeignKeyConstraint(
+            ["active_consolidation_event_id", "competition_a_id", "competition_b_id"],
+            [
+                "duplicate_decision_events.id",
+                "duplicate_decision_events.candidate_a_id",
+                "duplicate_decision_events.candidate_b_id",
+            ],
+            ondelete="RESTRICT",
+            name="fk_dup_cand_active_consol_event",
+            use_alter=True,
+        ),
         Index("ix_duplicate_candidates_state_score", "review_state", "score"),
+        Index(
+            "ix_dup_cand_queue",
+            "review_state",
+            text("score DESC"),
+            text("created_at ASC"),
+            text("competition_a_id ASC"),
+            text("competition_b_id ASC"),
+        ),
+        Index(
+            "ix_dup_cand_active_consol",
+            "active_consolidation_event_id",
+            postgresql_where=text("active_consolidation_event_id IS NOT NULL"),
+        ),
     )
 
     competition_a_id: Mapped[int] = mapped_column(
@@ -883,6 +1049,11 @@ class DuplicateCandidate(Base):
     review_state: Mapped[str] = mapped_column(
         String(24), nullable=False, server_default="pending"
     )
+    review_revision: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    current_classification_event_id: Mapped[uuid.UUID | None] = mapped_column()
+    active_consolidation_event_id: Mapped[uuid.UUID | None] = mapped_column()
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -894,7 +1065,8 @@ class DuplicateDecisionEvent(Base):
     __tablename__ = "duplicate_decision_events"
     __table_args__ = (
         CheckConstraint(
-            "action IN ('confirmed_same', 'confirmed_distinct', 'consolidated', 'reversed')",
+            "action IN ('confirmed_same', 'confirmed_distinct', 'consolidated', 'reversed', "
+            "'classified_same', 'classified_distinct')",
             name="ck_duplicate_decision_action",
         ),
         CheckConstraint(
@@ -906,8 +1078,35 @@ class DuplicateDecisionEvent(Base):
             name="ck_duplicate_decision_expected_revisions",
         ),
         CheckConstraint(
-            "resulting_a_revision = expected_a_revision + 1 AND "
-            "resulting_b_revision = expected_b_revision + 1",
+            "(event_schema_version IS NULL "
+            "AND action IN ('confirmed_same', 'confirmed_distinct', 'consolidated', 'reversed') "
+            "AND resulting_a_revision = expected_a_revision + 1 "
+            "AND resulting_b_revision = expected_b_revision + 1 "
+            "AND assessment_snapshot IS NULL AND impact_snapshot IS NULL "
+            "AND redirect_transition IS NULL AND classification_event_id IS NULL "
+            "AND pair_review_revision IS NULL AND evaluated_at IS NULL) "
+            "OR (event_schema_version = 1 "
+            "AND action IN ('classified_same', 'classified_distinct') "
+            "AND resulting_a_revision = expected_a_revision "
+            "AND resulting_b_revision = expected_b_revision "
+            "AND assessment_snapshot IS NOT NULL AND impact_snapshot IS NULL "
+            "AND redirect_transition IS NULL AND classification_event_id IS NULL "
+            "AND consolidation_event_id IS NULL AND pair_review_revision >= 1 "
+            "AND evaluated_at IS NOT NULL) "
+            "OR (event_schema_version = 1 AND action = 'consolidated' "
+            "AND resulting_a_revision = expected_a_revision + 1 "
+            "AND resulting_b_revision = expected_b_revision + 1 "
+            "AND assessment_snapshot IS NULL AND impact_snapshot IS NOT NULL "
+            "AND redirect_transition IS NOT NULL AND classification_event_id IS NOT NULL "
+            "AND consolidation_event_id IS NULL AND pair_review_revision >= 1 "
+            "AND evaluated_at IS NOT NULL) "
+            "OR (event_schema_version = 1 AND action = 'reversed' "
+            "AND resulting_a_revision = expected_a_revision + 1 "
+            "AND resulting_b_revision = expected_b_revision + 1 "
+            "AND assessment_snapshot IS NULL AND impact_snapshot IS NOT NULL "
+            "AND redirect_transition IS NOT NULL AND classification_event_id IS NULL "
+            "AND consolidation_event_id IS NOT NULL AND pair_review_revision >= 1 "
+            "AND evaluated_at IS NOT NULL)",
             name="ck_duplicate_decision_result_revisions",
         ),
         CheckConstraint(
@@ -919,10 +1118,63 @@ class DuplicateDecisionEvent(Base):
             "(action <> 'reversed' AND consolidation_event_id IS NULL)",
             name="ck_duplicate_decision_consolidation_reference",
         ),
+        CheckConstraint(
+            "assessment_snapshot IS NULL OR ("
+            "jsonb_typeof(assessment_snapshot) = 'object' "
+            "AND octet_length(assessment_snapshot::text) <= 1048576)",
+            name="ck_duplicate_decision_assessment_snapshot",
+        ),
+        CheckConstraint(
+            "impact_snapshot IS NULL OR ("
+            "jsonb_typeof(impact_snapshot) = 'object' "
+            "AND octet_length(impact_snapshot::text) <= 1048576)",
+            name="ck_duplicate_decision_impact_snapshot",
+        ),
+        CheckConstraint(
+            "redirect_transition IS NULL OR ("
+            "jsonb_typeof(redirect_transition) = 'object' "
+            "AND redirect_transition ?& array['source_id','survivor_id',"
+            "'before_source_target','after_source_target',"
+            "'before_survivor_target','after_survivor_target'] "
+            "AND redirect_transition - array['source_id','survivor_id',"
+            "'before_source_target','after_source_target',"
+            "'before_survivor_target','after_survivor_target'] = '{}'::jsonb "
+            "AND (redirect_transition->'source_id')::text ~ '^[1-9][0-9]*$' "
+            "AND (redirect_transition->'survivor_id')::text ~ '^[1-9][0-9]*$' "
+            "AND redirect_transition->'source_id' <> redirect_transition->'survivor_id' "
+            "AND (redirect_transition->'source_id')::bigint "
+            "IN (competition_a_id, competition_b_id) "
+            "AND (redirect_transition->'survivor_id')::bigint "
+            "IN (competition_a_id, competition_b_id) "
+            "AND jsonb_typeof(redirect_transition->'before_survivor_target') = 'null' "
+            "AND jsonb_typeof(redirect_transition->'after_survivor_target') = 'null' "
+            "AND ((action = 'consolidated' "
+            "AND jsonb_typeof(redirect_transition->'before_source_target') = 'null' "
+            "AND (redirect_transition->'after_source_target') = "
+            "(redirect_transition->'survivor_id')) "
+            "OR (action = 'reversed' "
+            "AND jsonb_typeof(redirect_transition->'after_source_target') = 'null' "
+            "AND (redirect_transition->'before_source_target') = "
+            "(redirect_transition->'survivor_id'))))",
+            name="ck_duplicate_decision_redirect_transition",
+        ),
+        UniqueConstraint(
+            "id", "candidate_a_id", "candidate_b_id", name="uq_duplicate_decision_id_pair"
+        ),
         ForeignKeyConstraint(
             ["candidate_a_id", "candidate_b_id"],
             ["duplicate_candidates.competition_a_id", "duplicate_candidates.competition_b_id"],
             ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["classification_event_id", "candidate_a_id", "candidate_b_id"],
+            [
+                "duplicate_decision_events.id",
+                "duplicate_decision_events.candidate_a_id",
+                "duplicate_decision_events.candidate_b_id",
+            ],
+            ondelete="RESTRICT",
+            name="fk_dup_event_classification_event",
         ),
         Index(
             "ix_duplicate_decision_pair_created",
@@ -931,11 +1183,12 @@ class DuplicateDecisionEvent(Base):
             "created_at",
         ),
         Index(
-            "uq_duplicate_decision_pair_consolidated",
+            "uq_duplicate_decision_pair_review_rev",
             "candidate_a_id",
             "candidate_b_id",
+            "pair_review_revision",
             unique=True,
-            postgresql_where=text("action IN ('confirmed_same', 'consolidated')"),
+            postgresql_where=text("pair_review_revision IS NOT NULL"),
         ),
         Index(
             "uq_duplicate_decision_reversed_consolidation",
@@ -965,6 +1218,13 @@ class DuplicateDecisionEvent(Base):
     consolidation_event_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("duplicate_decision_events.id", ondelete="RESTRICT")
     )
+    event_schema_version: Mapped[int | None] = mapped_column(Integer)
+    pair_review_revision: Mapped[int | None] = mapped_column(BigInteger)
+    classification_event_id: Mapped[uuid.UUID | None] = mapped_column()
+    assessment_snapshot: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+    impact_snapshot: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+    redirect_transition: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+    evaluated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

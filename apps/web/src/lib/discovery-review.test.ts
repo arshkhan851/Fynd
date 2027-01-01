@@ -1,6 +1,8 @@
 import { afterEach, expect, it, vi } from "vitest";
 import {
+  classifyDuplicate,
   confirmDuplicateAction,
+  consolidateDuplicate,
   decideDuplicate,
   decideEvidence,
   duplicateApi,
@@ -75,16 +77,50 @@ it("surfaces stale duplicate conflicts and never automatically retries", async (
   expect(fetch).toHaveBeenCalledTimes(1);
 });
 
-it("posts reversal once with both current revisions", async () => {
+it("posts reversal once with both current revisions and impact token", async () => {
   const fetch = vi.fn().mockResolvedValue(Response.json({ status: "recorded" }));
   vi.stubGlobal("fetch", fetch);
   await reverseDuplicate("http://localhost:8000", "evt-1", {
-    reason: "undo incorrect match", expected_a_revision: 5, expected_b_revision: 8,
+    reason: "undo incorrect match",
+    expected_a_revision: 5,
+    expected_b_revision: 8,
+    expected_review_revision: 2,
+    impact_token: "dup-reversal-impact-v1:abc",
   });
   expect(fetch).toHaveBeenCalledTimes(1);
   expect(fetch.mock.calls[0][1]).toMatchObject({
     method: "POST", body: JSON.stringify({
-      reason: "undo incorrect match", expected_a_revision: 5, expected_b_revision: 8,
+      reason: "undo incorrect match",
+      expected_a_revision: 5,
+      expected_b_revision: 8,
+      expected_review_revision: 2,
+      impact_token: "dup-reversal-impact-v1:abc",
     }),
   });
+});
+
+it("keeps classification and consolidation requests separate", async () => {
+  const fetch = vi.fn().mockImplementation(async () => Response.json({ status: "recorded" }));
+  vi.stubGlobal("fetch", fetch);
+  await classifyDuplicate("http://localhost:8000", 3, 9, {
+    action: "classified_same",
+    reason: "same occurrence",
+    expected_a_revision: 0,
+    expected_b_revision: 0,
+    expected_review_revision: 0,
+    expected_classification_event_id: null,
+    assessment_digest: "dup-assess-v1:abc",
+  });
+  await consolidateDuplicate("http://localhost:8000", 3, 9, {
+    survivor_competition_id: 9,
+    reason: "keep 9",
+    expected_a_revision: 0,
+    expected_b_revision: 0,
+    expected_review_revision: 1,
+    classification_event_id: "cls-1",
+    impact_token: "dup-impact-v1:def",
+  });
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(fetch.mock.calls[0][0].toString()).toContain("/3/9/classify");
+  expect(fetch.mock.calls[1][0].toString()).toContain("/3/9/consolidate");
 });

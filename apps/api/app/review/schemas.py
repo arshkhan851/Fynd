@@ -86,7 +86,29 @@ class DuplicateDecisionRequest(BaseModel):
         return self
 
 
+class DuplicateClassificationRequest(BaseModel):
+    action: Literal["classified_same", "classified_distinct"]
+    reason: str = Field(min_length=1, max_length=2000)
+    expected_a_revision: int = Field(strict=True, ge=0, lt=2**63 - 1)
+    expected_b_revision: int = Field(strict=True, ge=0, lt=2**63 - 1)
+    expected_review_revision: int = Field(strict=True, ge=0, lt=2**63 - 1)
+    expected_classification_event_id: UUID | None = None
+    assessment_digest: str = Field(min_length=15, max_length=128)
+
+
+class DuplicateConsolidationRequest(BaseModel):
+    survivor_competition_id: int = Field(strict=True, ge=1)
+    reason: str = Field(min_length=1, max_length=2000)
+    expected_a_revision: int = Field(strict=True, ge=0, lt=2**63 - 1)
+    expected_b_revision: int = Field(strict=True, ge=0, lt=2**63 - 1)
+    expected_review_revision: int = Field(strict=True, ge=0, lt=2**63 - 1)
+    classification_event_id: UUID
+    impact_token: str = Field(min_length=15, max_length=128)
+
+
 class DuplicateReversalRequest(BaseModel):
     reason: str = Field(min_length=1, max_length=2000)
     expected_a_revision: int = Field(strict=True, ge=0, lt=2**63 - 1)
     expected_b_revision: int = Field(strict=True, ge=0, lt=2**63 - 1)
+    expected_review_revision: int | None = Field(default=None, strict=True, ge=0, lt=2**63 - 1)
+    impact_token: str = Field(min_length=24, max_length=128)

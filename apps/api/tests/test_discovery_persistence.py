@@ -75,7 +75,7 @@ pytestmark = pytest.mark.integration
 
 @pytest.fixture(autouse=True)
 def synthetic_source_authorization(monkeypatch):
-    def authorize(source_id, operation):
+    def authorize(source_id, operation, **_kw):
         prefix = "synthetic-test-source:"
         assert source_id.startswith(prefix)
         assert operation in {"store", "internal_review"}
@@ -249,7 +249,7 @@ def test_pipeline_persistence_failure_rolls_back_all_candidate_rows(db_session, 
         pending_evidence = [row for row in db_session.new if isinstance(row, FieldEvidence)]
         if pending_evidence:
             partial_competition_ids.extend(row.competition_id for row in pending_evidence)
-            raise RuntimeError("simulated end-to-end evidence insert failure")
+            raise ValueError("simulated end-to-end evidence insert failure")
         return original_flush(objects=objects)
 
     monkeypatch.setattr("app.discovery.orchestration.authorize_source_execution", authorize)
@@ -515,7 +515,7 @@ def test_extraction_persistence_rollback_removes_partial_candidate(db_session, m
         pending_evidence = [row for row in db_session.new if isinstance(row, FieldEvidence)]
         if pending_evidence:
             partial_competition_ids.extend(row.competition_id for row in pending_evidence)
-            raise RuntimeError("simulated extracted evidence insert failure")
+            raise ValueError("simulated extracted evidence insert failure")
         return original_flush(objects=objects)
 
     monkeypatch.setattr(db_session, "flush", fail_when_evidence_is_pending)
@@ -550,7 +550,7 @@ def test_extraction_persistence_rollback_removes_partial_candidate(db_session, m
 
 
 def test_extraction_persistence_keeps_field_scope_filtering(db_session, monkeypatch):
-    def title_only_authorization(source_id, operation):
+    def title_only_authorization(source_id, operation, **_kw):
         assert operation in {"store", "internal_review"}
         return SimpleNamespace(
             id=source_id,
@@ -743,7 +743,7 @@ def test_existing_source_does_not_refresh_when_only_unauthorized_fields_are_obse
     monkeypatch.setattr(
         persistence,
         "authorize_source_operation",
-        lambda source_id, operation: SimpleNamespace(
+        lambda source_id, operation, **_kw: SimpleNamespace(
             id=source_id,
             publisher_name="Scope Events",
             source_kind="aggregator",
@@ -975,12 +975,25 @@ def test_concurrent_same_url_refreshes_retain_distinct_observations_once(monkeyp
         caller_session.close()
         finish_persistence_worker(executor, worker_future)
         with SessionLocal.begin() as cleanup_session:
-            matching_competitions = select(CompetitionSource.competition_id).where(
-                CompetitionSource.normalized_url == source_url
+            matching_competitions = list(
+                cleanup_session.scalars(
+                    select(CompetitionSource.competition_id).where(
+                        CompetitionSource.normalized_url == source_url
+                    )
+                ).all()
             )
-            cleanup_session.execute(
-                delete(Competition).where(Competition.id.in_(matching_competitions))
-            )
+            if matching_competitions:
+                has_audit = cleanup_session.scalar(
+                    text(
+                        "SELECT EXISTS (SELECT 1 FROM duplicate_assessment_changes "
+                        "WHERE competition_id = ANY(:cids))"
+                    ),
+                    {"cids": matching_competitions},
+                )
+                if not has_audit:
+                    cleanup_session.execute(
+                        delete(Competition).where(Competition.id.in_(matching_competitions))
+                    )
             publisher_has_sources = exists(
                 select(CompetitionSource.id).where(
                     CompetitionSource.publisher_id == SourcePublisher.id
@@ -1215,7 +1228,9 @@ def test_refresh_preserves_published_canonical_and_redirected_competition_state(
     db_session.add(source)
     db_session.flush()
     competition_column_names = tuple(
-        attribute.key for attribute in inspect(Competition).column_attrs
+        attribute.key
+        for attribute in inspect(Competition).column_attrs
+        if attribute.key != "assessment_revision"
     )
     competition_ids = (canonical.id, redirected.id)
     original_competitions = db_session.scalars(
@@ -1268,6 +1283,8 @@ def test_refresh_preserves_published_canonical_and_redirected_competition_state(
     assert canonical.publication_state == "published"
     assert canonical.is_published is True
     assert canonical.duplicate_of_id is None
+    assert canonical.assessment_revision == 0
+    assert redirected.assessment_revision == 1
     assert canonical.revision == 12
     assert redirected.publication_state == "unpublished"
     assert redirected.is_published is False
@@ -1407,7 +1424,7 @@ def test_observations_outside_registry_field_scope_are_reported_and_not_persiste
 ):
     source_url = "https://events.example.test/2027/scoped-observations"
 
-    def authorize(source_id, operation):
+    def authorize(source_id, operation, **_kw):
         assert source_id == "synthetic-test-source:Scoped Events"
         assert operation in {"store", "internal_review"}
         return SimpleNamespace(
@@ -1641,12 +1658,25 @@ def test_concurrent_ingestion_waits_for_caller_transaction_and_counts_existing(m
         # The two worker transactions commit independently, so remove only this
         # test's uniquely named records after assertions or failure.
         with SessionLocal.begin() as cleanup_session:
-            matching_competitions = select(CompetitionSource.competition_id).where(
-                CompetitionSource.normalized_url == source_url
+            matching_competitions = list(
+                cleanup_session.scalars(
+                    select(CompetitionSource.competition_id).where(
+                        CompetitionSource.normalized_url == source_url
+                    )
+                ).all()
             )
-            cleanup_session.execute(
-                delete(Competition).where(Competition.id.in_(matching_competitions))
-            )
+            if matching_competitions:
+                has_audit = cleanup_session.scalar(
+                    text(
+                        "SELECT EXISTS (SELECT 1 FROM duplicate_assessment_changes "
+                        "WHERE competition_id = ANY(:cids))"
+                    ),
+                    {"cids": matching_competitions},
+                )
+                if not has_audit:
+                    cleanup_session.execute(
+                        delete(Competition).where(Competition.id.in_(matching_competitions))
+                    )
             publisher_has_sources = exists(
                 select(CompetitionSource.id).where(
                     CompetitionSource.publisher_id == SourcePublisher.id
@@ -2045,12 +2075,25 @@ def test_concurrent_same_url_different_registry_id_fails_second_candidate(
         finish_persistence_worker(executor, worker_future)
 
         with SessionLocal.begin() as cleanup_session:
-            matching_competitions = select(CompetitionSource.competition_id).where(
-                CompetitionSource.normalized_url == source_url
+            matching_competitions = list(
+                cleanup_session.scalars(
+                    select(CompetitionSource.competition_id).where(
+                        CompetitionSource.normalized_url == source_url
+                    )
+                ).all()
             )
-            cleanup_session.execute(
-                delete(Competition).where(Competition.id.in_(matching_competitions))
-            )
+            if matching_competitions:
+                has_audit = cleanup_session.scalar(
+                    text(
+                        "SELECT EXISTS (SELECT 1 FROM duplicate_assessment_changes "
+                        "WHERE competition_id = ANY(:cids))"
+                    ),
+                    {"cids": matching_competitions},
+                )
+                if not has_audit:
+                    cleanup_session.execute(
+                        delete(Competition).where(Competition.id.in_(matching_competitions))
+                    )
             publisher_has_sources = exists(
                 select(CompetitionSource.id).where(
                     CompetitionSource.publisher_id == SourcePublisher.id
@@ -2134,7 +2177,7 @@ def test_failed_candidate_rolls_back_its_rows_and_continues(db_session, monkeypa
         ]
         if pending_sources:
             failed_competition_ids.extend(row.competition_id for row in pending_sources)
-            raise RuntimeError("simulated source insert failure")
+            raise ValueError("simulated source insert failure")
         return original_flush(objects=objects)
 
     monkeypatch.setattr(db_session, "flush", fail_on_first_source_flush)
@@ -2156,7 +2199,7 @@ def test_failed_candidate_rolls_back_its_rows_and_continues(db_session, monkeypa
     )
 
     assert summary.failed == 1
-    assert "Discovery candidate 1 failed persistence (RuntimeError)" in caplog.text
+    assert "Discovery candidate 1 failed persistence (ValueError)" in caplog.text
     assert summary.discovered == 1
     assert summary.existing == 0
     assert len(failed_competition_ids) == 1

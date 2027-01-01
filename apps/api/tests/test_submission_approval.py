@@ -1100,11 +1100,28 @@ def test_concurrent_approval_attempts_publish_once_and_record_one_event(monkeypa
             db.execute(
                 delete(OrganizerSubmission).where(OrganizerSubmission.id == submission_id)
             )
+            has_audit = False
             if competition_id is not None:
-                db.execute(delete(Competition).where(Competition.id == competition_id))
-            db.execute(delete(Organizer).where(Organizer.name == f"Race Test Organizer {suffix}"))
+                from sqlalchemy import text as sql_text
+
+                has_audit = bool(
+                    db.scalar(
+                        sql_text(
+                            "SELECT EXISTS (SELECT 1 FROM duplicate_assessment_changes "
+                            "WHERE competition_id = :cid)"
+                        ),
+                        {"cid": competition_id},
+                    )
+                )
+                if not has_audit:
+                    db.execute(delete(Competition).where(Competition.id == competition_id))
+            if not has_audit:
+                db.execute(
+                    delete(Organizer).where(Organizer.name == f"Race Test Organizer {suffix}")
+                )
             db.execute(delete(UserSession).where(UserSession.user_id.in_([admin_id, submitter_id])))
-            db.execute(delete(User).where(User.id.in_([admin_id, submitter_id])))
+            if not has_audit:
+                db.execute(delete(User).where(User.id.in_([admin_id, submitter_id])))
             db.commit()
 
 

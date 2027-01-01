@@ -3,19 +3,33 @@
 import { useEffect, useState } from "react";
 
 import {
-  decideDuplicate,
+  classifyDuplicate,
+  confirmDuplicateAction,
+  consolidateDuplicate,
   duplicateApi,
   DuplicateDetail,
+  DuplicateFieldValue,
   DuplicateQueueItem,
-  confirmDuplicateAction,
   listDuplicateCandidates,
   ReviewApiError,
   reverseDuplicate,
   safeSourceUrl,
 } from "@/lib/discovery-review";
 
-function dateLabel(value: string | null, time: string | null) {
-  return value ?? (time ? new Date(time).toLocaleString() : "Not provided");
+function renderField(value: DuplicateFieldValue | undefined): string {
+  if (value === undefined || value === null) return "Not recorded";
+  if (typeof value === "string") return value;
+  return `Restricted (${value.reason})`;
+}
+
+function renderQueueTitle(
+  title: string | null,
+  redacted: boolean | undefined,
+  reason: string | null | undefined,
+  id: number,
+): string {
+  if (redacted) return `Restricted (${reason ?? "restricted"})`;
+  return title ?? `Competition ${id}`;
 }
 
 export function DuplicateReview({ apiBaseUrl }: { apiBaseUrl: string }) {
@@ -23,8 +37,10 @@ export function DuplicateReview({ apiBaseUrl }: { apiBaseUrl: string }) {
   const [hasMore, setHasMore] = useState(false);
   const [offset, setOffset] = useState(0);
   const [detail, setDetail] = useState<DuplicateDetail | null>(null);
-  const [canonicalId, setCanonicalId] = useState<number | "">("");
-  const [reason, setReason] = useState("");
+  const [survivorId, setSurvivorId] = useState<number | "">("");
+  const [classifyReason, setClassifyReason] = useState("");
+  const [consolidateReason, setConsolidateReason] = useState("");
+  const [reversalReason, setReversalReason] = useState("");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
@@ -48,8 +64,10 @@ export function DuplicateReview({ apiBaseUrl }: { apiBaseUrl: string }) {
     setBusy(true);
     setError("");
     setMessage("");
-    setCanonicalId("");
-    setReason("");
+    setSurvivorId("");
+    setClassifyReason("");
+    setConsolidateReason("");
+    setReversalReason("");
     try {
       setDetail(await duplicateApi<DuplicateDetail>(apiBaseUrl, `/${item.competition_a_id}/${item.competition_b_id}`));
     } catch (cause) {
@@ -64,6 +82,10 @@ export function DuplicateReview({ apiBaseUrl }: { apiBaseUrl: string }) {
     if (!detail) return;
     const aId = detail.candidate.competition_a_id;
     const bId = detail.candidate.competition_b_id;
+    setSurvivorId("");
+    setClassifyReason("");
+    setConsolidateReason("");
+    setReversalReason("");
     setDetail(null);
     try {
       setDetail(await duplicateApi<DuplicateDetail>(apiBaseUrl, `/${aId}/${bId}`));
@@ -73,59 +95,87 @@ export function DuplicateReview({ apiBaseUrl }: { apiBaseUrl: string }) {
     }
   }
 
-  async function decide(action: "confirmed_same" | "confirmed_distinct") {
-    if (!detail || !reason.trim()) return;
-    const canonical = detail.competitions.find((item) => item.id === canonicalId);
-    if (!confirmDuplicateAction(
-      action,
-      typeof canonicalId === "number" ? canonical?.title ?? `Competition ${canonicalId}` : null,
-      reason,
-      window.confirm.bind(window),
-    )) {
-      if (action === "confirmed_same" && typeof canonicalId !== "number") {
-        setError("Select the canonical competition before confirming these records are the same.");
-      }
-      return;
-    }
+  async function classify(action: "classified_same" | "classified_distinct") {
+    if (!detail || !classifyReason.trim()) return;
+    if (!confirmDuplicateAction(action, null, classifyReason, window.confirm.bind(window))) return;
     setBusy(true);
     setError("");
     setMessage("");
     try {
-      await decideDuplicate(apiBaseUrl, detail.candidate.competition_a_id, detail.candidate.competition_b_id, {
+      await classifyDuplicate(apiBaseUrl, detail.candidate.competition_a_id, detail.candidate.competition_b_id, {
         action,
-        reason: reason.trim(),
+        reason: classifyReason.trim(),
         expected_a_revision: detail.competitions[0].revision,
         expected_b_revision: detail.competitions[1].revision,
-        ...(action === "confirmed_same" ? { canonical_competition_id: canonicalId as number } : {}),
+        expected_review_revision: detail.candidate.review_revision,
+        expected_classification_event_id: detail.candidate.current_classification_event_id,
+        assessment_digest: detail.assessment.assessment_digest,
       });
-      setMessage(action === "confirmed_same"
-        ? "Duplicate confirmed. The secondary record is redirected and excluded from public results."
-        : "Distinct decision recorded.");
+      setMessage(
+        action === "classified_same"
+          ? "Classification recorded as same occurrence. No redirect occurred; consolidation requires separate confirmation."
+          : "Classification recorded as distinct occurrences. No redirect occurred.",
+      );
       await refreshCurrent();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Decision failed. No automatic retry was made.");
+      setError(cause instanceof Error ? cause.message : "Classification failed. No automatic retry was made.");
       if (cause instanceof ReviewApiError && cause.status === 409) await refreshCurrent();
     } finally {
       setBusy(false);
     }
   }
 
-  async function reverse(eventId: string) {
-    if (!detail || !reason.trim()) {
-      setError("Enter a reason before reversing a consolidation.");
+  async function consolidate() {
+    if (!detail || !consolidateReason.trim() || typeof survivorId !== "number") return;
+    const impact = detail.consolidation_impacts[String(survivorId)];
+    const classId = detail.candidate.current_classification_event_id;
+    if (!impact || !classId || !impact.complete) {
+      setError("Consolidation impact token is unavailable. Refresh the assessment first.");
       return;
     }
-    if (!window.confirm("Reverse this consolidation? The operation is allowed only if neither competition has changed since consolidation.")) return;
+    const label = renderField(detail.competitions.find((c) => c.id === survivorId)?.fields.title);
+    if (!confirmDuplicateAction("consolidated", label, consolidateReason, window.confirm.bind(window))) return;
+    setBusy(true);
+    setError("");
+    setMessage("");
+    try {
+      await consolidateDuplicate(apiBaseUrl, detail.candidate.competition_a_id, detail.candidate.competition_b_id, {
+        survivor_competition_id: survivorId,
+        reason: consolidateReason.trim(),
+        expected_a_revision: detail.competitions[0].revision,
+        expected_b_revision: detail.competitions[1].revision,
+        expected_review_revision: detail.candidate.review_revision,
+        classification_event_id: classId,
+        impact_token: impact.token,
+      });
+      setMessage("Consolidation recorded. The secondary record is redirected and excluded from public results.");
+      await refreshCurrent();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Consolidation failed. No automatic retry was made.");
+      if (cause instanceof ReviewApiError && cause.status === 409) await refreshCurrent();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function reverse(eventId: string, token: string | null) {
+    if (!detail || !reversalReason.trim() || !token) {
+      setError("Enter a reason and refresh the reversal impact token before reversing.");
+      return;
+    }
+    if (!window.confirm("Reverse this consolidation? Only the redirect is removed; history and private data remain intact.")) return;
     setBusy(true);
     setError("");
     setMessage("");
     try {
       await reverseDuplicate(apiBaseUrl, eventId, {
-        reason: reason.trim(),
+        reason: reversalReason.trim(),
         expected_a_revision: detail.competitions[0].revision,
         expected_b_revision: detail.competitions[1].revision,
+        expected_review_revision: detail.candidate.review_revision,
+        impact_token: token,
       });
-      setMessage("Consolidation reversal recorded. Public visibility is restored subject to each record’s publication state.");
+      setMessage("Previously consolidated; reversed; re-review required.");
       await refreshCurrent();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Reversal failed. No automatic retry was made.");
@@ -135,16 +185,34 @@ export function DuplicateReview({ apiBaseUrl }: { apiBaseUrl: string }) {
     }
   }
 
+  const canClassify = Boolean(
+    detail
+    && detail.assessment.assessment_complete
+    && !detail.candidate.active_consolidation_event_id
+    && detail.competitions[0].duplicate_of_id === null
+    && detail.competitions[1].duplicate_of_id === null,
+  );
+  const canConsolidate = Boolean(
+    detail
+    && detail.candidate.lifecycle_status === "classified_same"
+    && detail.candidate.classification_valid
+    && !detail.candidate.active_consolidation_event_id
+    && Object.keys(detail.consolidation_impacts).length > 0,
+  );
+  const selectedImpact = detail && typeof survivorId === "number"
+    ? detail.consolidation_impacts[String(survivorId)]
+    : undefined;
+
   return <section className="page-shell state-panel" aria-labelledby="duplicate-review-heading">
     <h2 id="duplicate-review-heading">Potential duplicates</h2>
     <p>Similarity signals help prioritize review; they do not establish that opportunities are the same.</p>
     {error && <p role="alert">{error}</p>}
     {message && <p role="status">{message}</p>}
     {items === null ? <p role="status">Loading duplicate queue…</p> : items.length === 0
-      ? <p>No pending duplicate candidates.</p>
+      ? <p>No duplicate candidates require review.</p>
       : <ul className="admin-queue">{items.map((item) => <li key={`${item.competition_a_id}:${item.competition_b_id}`}>
-        <div><h3>{item.title_a ?? `Competition ${item.competition_a_id}`} / {item.title_b ?? `Competition ${item.competition_b_id}`}</h3>
-          <p>Match score {item.score} · revisions {item.revision_a} / {item.revision_b}</p></div>
+        <div><h3>{renderQueueTitle(item.title_a, item.title_a_redacted, item.title_a_reason, item.competition_a_id)} / {renderQueueTitle(item.title_b, item.title_b_redacted, item.title_b_reason, item.competition_b_id)}</h3>
+          <p>State {item.review_state} · review v{item.review_revision} · score {item.score} · revisions {item.revision_a} / {item.revision_b}</p></div>
         <button type="button" disabled={busy} onClick={() => void open(item)}>Compare records</button>
       </li>)}</ul>}
     <nav aria-label="Duplicate queue pages">
@@ -155,55 +223,117 @@ export function DuplicateReview({ apiBaseUrl }: { apiBaseUrl: string }) {
     {busy && <p role="status">Saving or loading duplicate review…</p>}
     {detail && <article aria-label="Duplicate comparison">
       <h3>Candidate details</h3>
-      <p>Match score: {detail.candidate.score} · Algorithm: {detail.candidate.algorithm_version} · State: {detail.candidate.review_state}</p>
-      <h4>Matching signals</h4><pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{JSON.stringify(detail.candidate.matching_signals, null, 2)}</pre>
+      <p>
+        Lifecycle: <strong>{detail.candidate.lifecycle_status}</strong>
+        {" · "}Summary: {detail.candidate.review_state}
+        {" · "}Review v{detail.candidate.review_revision}
+        {" · "}Algorithm: {detail.candidate.algorithm_version}
+      </p>
+      {detail.candidate.stale_reasons.length > 0 && (
+        <p role="status">Assessment status: {detail.candidate.stale_reasons.join(", ")}</p>
+      )}
+      {!detail.assessment.assessment_complete && (
+        <p role="alert">Assessment incomplete: {detail.assessment.incomplete_reasons.join(", ")}</p>
+      )}
+      <h4>Detection signals (authorization-filtered)</h4>
+      {detail.candidate.matching_signals.redacted === true
+        ? <p>Signals redacted ({String(detail.candidate.matching_signals.reason ?? "restricted")}).</p>
+        : <pre style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{JSON.stringify(detail.candidate.matching_signals, null, 2)}</pre>}
       <div className="duplicate-comparison" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 28rem), 1fr))", gap: "1rem" }}>
         {detail.competitions.map((competition) => <section className="state-panel" key={competition.id}>
-          <h3>{competition.title ?? `Competition ${competition.id}`}</h3>
-          <p>Record {competition.id} · revision {competition.revision} · {competition.publication_state}
+          <h3>{renderField(competition.fields.title)}</h3>
+          <p>Record {competition.id} · revision {competition.revision} · assessment v{competition.assessment_revision} · {competition.publication_state}
             {competition.duplicate_of_id ? ` · redirects to ${competition.duplicate_of_id}` : ""}</p>
           <dl>
-            <dt>Organizers</dt><dd>{competition.organizers.join(", ") || "Not recorded"}</dd>
-            <dt>Deadline</dt><dd>{dateLabel(competition.registration_deadline_on, competition.registration_deadline_at)}</dd>
-            <dt>Event dates</dt><dd>{dateLabel(competition.event_starts_on, competition.event_starts_at)} – {dateLabel(competition.event_ends_on, competition.event_ends_at)}</dd>
-            <dt>Official URL</dt><dd>{competition.official_url ?? "Not recorded"}</dd>
-            <dt>Registration URL</dt><dd>{competition.registration_url ?? "Not recorded"}</dd>
+            <dt>Organizers</dt>
+            <dd>{competition.organizers.length === 0 ? "Not recorded" : competition.organizers.map((org) => org.authorized && org.name ? org.name : `Restricted (#${org.organizer_id}: ${org.reason ?? "unknown"})`).join(", ")}</dd>
+            <dt>Deadline</dt><dd>{renderField(competition.fields.registration_deadline_on)} / {renderField(competition.fields.registration_deadline_at)}</dd>
+            <dt>Event start</dt><dd>{renderField(competition.fields.event_starts_on)} / {renderField(competition.fields.event_starts_at)}</dd>
+            <dt>Event end</dt><dd>{renderField(competition.fields.event_ends_on)} / {renderField(competition.fields.event_ends_at)}</dd>
+            <dt>Official URL</dt><dd>{renderField(competition.fields.official_url)}</dd>
+            <dt>Registration URL</dt><dd>{renderField(competition.fields.registration_url)}</dd>
           </dl>
           <h4>Sources and evidence</h4>
           {competition.sources.length === 0 && <p>No source records.</p>}
           {competition.sources.map((source) => <section key={source.id}>
             <h5>{source.publisher ?? source.source_kind} · {source.check_status}</h5>
-            {source.source_url && (safeSourceUrl(source.source_url)
-              ? <a href={safeSourceUrl(source.source_url)} target="_blank" rel="noopener noreferrer">Open source record</a>
-              : <p>Source URL unavailable or unsafe</p>)}
+            {source.source_url_redacted
+              ? <p>Source URL restricted</p>
+              : source.source_url && (safeSourceUrl(source.source_url)
+                ? <a href={safeSourceUrl(source.source_url)} target="_blank" rel="noopener noreferrer">Open source record</a>
+                : <p>Source URL unavailable or unsafe</p>)}
             {source.evidence.map((evidence) => <details key={evidence.id}>
-              <summary>{evidence.field_name}{evidence.field_key ? ` (${evidence.field_key})` : ""} · {evidence.review_state}</summary>
-              <p>{JSON.stringify(evidence.observed_value)}</p>
-              <p>{evidence.excerpt ?? "No excerpt"} · observed {new Date(evidence.observed_at).toLocaleString()} · confidence {evidence.confidence ?? "not supplied"}</p>
+              <summary>{evidence.field_name}{evidence.field_key ? ` (${evidence.field_key})` : ""} · {evidence.review_state}{evidence.redacted ? " · restricted" : ""}</summary>
+              {evidence.redacted
+                ? <p>Value and excerpt withheld ({evidence.authorization_reason}).</p>
+                : <>
+                    <p>{JSON.stringify(evidence.observed_value)}</p>
+                    <p>{evidence.excerpt ?? "No excerpt"} · observed {evidence.observed_at ? new Date(evidence.observed_at).toLocaleString() : "unknown"} · confidence {evidence.confidence ?? "not supplied"}</p>
+                  </>}
             </details>)}
           </section>)}
         </section>)}
       </div>
-      {detail.candidate.review_state === "pending" && <fieldset disabled={busy}>
-        <legend>Record decision</legend>
-        <label>Canonical survivor (required to confirm same)
-          <select value={canonicalId} onChange={(event) => setCanonicalId(event.target.value ? Number(event.target.value) : "")}>
+
+      <fieldset disabled={busy}>
+        <legend>Step 1: Classify (no redirect)</legend>
+        <label>Classification reason (required)
+          <textarea value={classifyReason} maxLength={2000} onChange={(event) => setClassifyReason(event.target.value)} />
+        </label>
+        <button type="button" disabled={!canClassify || !classifyReason.trim()} onClick={() => void classify("classified_same")}>Classify same occurrence</button>
+        <button type="button" disabled={!canClassify || !classifyReason.trim()} onClick={() => void classify("classified_distinct")}>Classify distinct occurrences</button>
+      </fieldset>
+
+      {canConsolidate && <fieldset disabled={busy}>
+        <legend>Step 2: Consolidate (separate redirect confirmation)</legend>
+        <label>Consolidation reason (required)
+          <textarea value={consolidateReason} maxLength={2000} onChange={(event) => setConsolidateReason(event.target.value)} />
+        </label>
+        <label>Canonical survivor (not preselected)
+          <select value={survivorId} onChange={(event) => setSurvivorId(event.target.value ? Number(event.target.value) : "")}>
             <option value="">Select a competition</option>
-            {detail.competitions.map((competition) => <option key={competition.id} value={competition.id}>{competition.title ?? `Competition ${competition.id}`} (#{competition.id})</option>)}
+            {detail.competitions.map((competition) => <option key={competition.id} value={competition.id}>
+              {renderField(competition.fields.title)} (#{competition.id})
+            </option>)}
           </select>
         </label>
-        <label>Decision reason (required)
-          <textarea value={reason} maxLength={2000} onChange={(event) => setReason(event.target.value)} />
-        </label>
-        <button type="button" disabled={!reason.trim() || canonicalId === ""} onClick={() => void decide("confirmed_same")}>Confirm same and consolidate</button>
-        <button type="button" disabled={!reason.trim()} onClick={() => void decide("confirmed_distinct")}>Confirm distinct</button>
+        {selectedImpact && (
+          <p role="status">
+            Impact: {selectedImpact.overlapping_pairs_count} overlapping pair(s)
+            {!selectedImpact.publication_safe ? " · publication safety conflict (cannot consolidate)" : ""}
+            {!selectedImpact.complete ? " · incomplete impact set" : ""}
+          </p>
+        )}
+        <button
+          type="button"
+          disabled={
+            !consolidateReason.trim()
+            || typeof survivorId !== "number"
+            || !selectedImpact
+            || !selectedImpact.publication_safe
+            || !selectedImpact.complete
+          }
+          onClick={() => void consolidate()}
+        >
+          Confirm consolidation redirect
+        </button>
       </fieldset>}
+
       {detail.history.length > 0 && <section aria-label="Duplicate decision history">
         <h4>Decision history</h4>
+        {detail.history.some((entry) => entry.can_reverse && entry.reversal_impact_token) && (
+          <label>Reversal reason (required)
+            <textarea value={reversalReason} maxLength={2000} onChange={(event) => setReversalReason(event.target.value)} />
+          </label>
+        )}
         {detail.history.map((entry) => <article key={entry.id}>
-          <p>{entry.created_at} · {entry.action} · administrator {entry.administrator_id}</p>
+          <p>{entry.created_at} · {entry.action} · v{entry.pair_review_revision ?? "legacy"} · administrator {entry.administrator_id}</p>
           <p>{entry.reason} · resulting revisions {entry.resulting_a_revision}/{entry.resulting_b_revision}</p>
-          {entry.can_reverse && <button type="button" disabled={busy || !reason.trim()} onClick={() => void reverse(entry.id)}>Reverse consolidation</button>}
+          {entry.can_reverse && entry.reversal_impact_token && (
+            <button type="button" disabled={busy || !reversalReason.trim()} onClick={() => void reverse(entry.id, entry.reversal_impact_token)}>
+              Reverse consolidation
+            </button>
+          )}
         </article>)}
       </section>}
     </article>}

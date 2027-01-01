@@ -269,6 +269,14 @@ identical input, policy versions and evaluation time.
   canonical fallback even when a historical write was authorized. All paths use
   the shared resolver.
 
+**Field authorization is separate from operation authorization:**
+`authorize_source_operation()` has no field argument. For every contributing
+item, validate the evaluated competition, source ownership, evidence/source identity,
+registry namespace, authorized source URL, and exact `field_name` membership in
+current `use.fields`. Both operation permissions and applicable grant coverage must
+pass. Title permission also governs its external-ID metadata. Operation permission
+alone never authorizes arbitrary stored evidence.
+
 **Canonical attribution rules (H2):** existing `competition_changes/service.py:88-103`
 `snapshot()` captures `FIELDS`, `categories`, and `publication_state`, and does
 **not** include `organizers`. `CompetitionChangeEvent` (`models.py:1077-1114`)
@@ -497,8 +505,11 @@ blocks direct mutation of a new counter:
   changed `Competition` column other than `duplicate_of_id` and `revision`.
 - `_refresh_existing_source()` (`discovery/persistence.py:123`) does not enter
   `canonical_write()` at all and sets `source.last_observed_at = func.now()`
-  (`:153`), which works today only because `persist_candidates()` does not
-  install canonical flush protection.
+  (`:153`). A Session-class `before_flush` listener is installed by
+  `competition_mutations.py`; `_refuse_unresolved_flush()` returns early outside
+  active canonical/initial/pair contexts when the Session is not marked blocked.
+  Refresh therefore does not depend on the listener being absent. Preserve that
+  protection and its rejected-transaction state when integrating material counters.
 - `reject_evidence()` (`review/service.py:751-779`) updates
   `evidence.review_state = "rejected"` directly (`:770`) without entering
   `canonical_write()` or incrementing `assessment_revision`.
@@ -582,6 +593,27 @@ that happened between polls. Such unmanaged changes are unsupported and must sto
 duplicate writes until reconciled by explicit activation. This is a required
 operational/writer integration, not an existing registry feature.
 
+**One validated policy basis:** capture one UTC evaluation instant and load the
+whole registry once with that explicit date. Resolve all relevant source operations
+and fields against that same validated registry and immutable matching manifest,
+not independently reloaded files per evidence item. Reuse the existing
+`authorization_decision()` rules for each operation after full loader validation;
+calling the decision helper alone is not a substitute for loader grant checks.
+Record a non-secret digest of the complete validated policy dependencies and compare
+it with the activated epoch basis inside the operation's database transaction.
+A missing or mismatched basis blocks assessment/actions. Revalidation at mutation
+and pre-commit boundaries must verify current activated versions, time boundaries,
+and the loaded-policy identity; an epoch is never a replacement for authorization.
+
+**Whole-registry failure semantics:** `load_registry()` validates all records and
+approved sources, not just the requested source. An unrelated invalid entry can
+therefore make authorization temporarily unavailable. Fail closed without exposing
+restricted values or manufacturing a durable revocation event for otherwise
+unchanged authorities. This availability failure differs from dependency-specific,
+monotonic classification invalidation. Do not weaken the loader to target-only
+validation. Existing environment-key, audit-note, and adapter checks still apply;
+no credential values belong in policy digests, snapshots, or diagnostics.
+
 **Exact UTC expiry boundaries (M1):** inspected `apps/api/app/discovery/registry.py`
 applies three distinct date comparisons and defaults `today = today or date.today()`
 (host local date, **not** UTC) in **two** places: `authorization_decision()`
@@ -630,8 +662,11 @@ pre-commit precondition hook in `competition_coordination.py`:
 - Run registered checks before `self.root.commit()` in
   `CoordinatedTransaction.commit()` and inside `_before_commit()` for
   session-owned roots.
-- Clear registered checks automatically in `_after_transaction_end()` and
-  `_finish()` so pooled connections or subsequent roots never inherit stale checks.
+- Store checks on the physical-root coordination handle. Clear them only when
+  that physical root completes, through `_finish()` (including session-owned root
+  completion). A joined Session's commit, rollback, close, or transaction-end event
+  must not clear an externally owned root's checks. Savepoint rollback does not
+  clear them either. Subsequent roots and pooled connections never inherit checks.
 - On expiry or failure, poison the binding/handle and fail closed with a fixed
   `Failure` category (proposed: `AUTHORIZATION_EXPIRED` or `ROLLBACK_REQUIRED`)
   without silently rolling back caller-owned work.
@@ -1271,42 +1306,44 @@ source links. It must:
    claim. No per-user cached unredacted response may outlive its authorization epoch.
 
 Build bounded admin assessment/impact responses inside an **ungated** read-only
-`REPEATABLE READ` transaction (consistent with existing `GET /admin/duplicates`
-routes using `get_db`, `review/router.py:36-56`) with explicit UTC evaluation
-time. Do **not** acquire the global exclusive writer advisory lock on GET
-endpoints — holding `pg_advisory_xact_lock(0x46594E44, 1)` for a bounded
-assessment read would stall discovery and review writers globally without adding
-safety. Release the read-only transaction when the request finishes; never hold
-it while the user decides. Read-only responses do not activate policies or mutate
-expired epochs. A changed epoch, expired boundary or unmatched activated policy
-makes the affected assessment unusable. Tokens exposed for a permitted action
-use authorized value projections plus durable dependency versions, not hidden raw
-denied values; no valid action token is issued for an incomplete required
-assessment. Every mutation handler must independently enroll the exclusive
-writer gate and recompute/validate the full assessment inside its coordinated
-transaction regardless of what any GET returned.
+`REPEATABLE READ` transaction with explicit UTC evaluation time. Existing `get_db()`
+only yields a normal Session; it guarantees neither this isolation nor read-only
+mode. Introduce a dedicated duplicate-review read dependency, configuring connection
+isolation and PostgreSQL read-only mode before the first statement, including
+administrator authentication. Its administrator dependency and GET handler must
+share the same FastAPI-cached Session. Never change isolation after authentication
+has already started a transaction. Do not change general `get_db()` or the existing
+`READ COMMITTED` coordinated writer dependency.
+
+Do not acquire the global exclusive writer advisory lock on GET endpoints. End
+and close the read transaction on success, failure, or cancellation; never retain
+it while a user decides. Verify database-enforced write rejection, coherent reads
+across concurrent commits, shared authentication/session identity, read settings
+not leaking to pooled writer connections, and reads proceeding while the writer
+gate is held. This is new infrastructure, not an existing GET guarantee.
+
+Read-only responses do not activate policies or mutate expired epochs. Changed
+epochs, expired boundaries, unmatched policy bases, or incomplete required authority
+make the assessment unusable and prevent valid action-token issuance. Tokens use
+authorized projections and durable dependency versions, not hidden denied values.
+Every mutation independently enrolls the writer gate and recomputes the complete
+assessment inside its coordinated transaction, regardless of what GET returned.
 
 ## 11. Verification evidence, tests and acceptance gates
 
-**Verified repository fact:** `tests/test_competition_coordination_postgres.py`
-contains real PostgreSQL lifecycle, blocking, timeout, external-owner and writer
-serialization tests; `persistence_verification.py:39-60` includes a coordination
-suite. Their presence is not execution evidence. No current-checkpoint coordination execution report was located in the inspected
-permitted documentation (including no committed post-`8797cf7` report file in
-`docs/`). Older Phase 3F/Pipeline evidence does not establish a pass after commit
-`8797cf7`. No tests or services were run for this specification.
+**Existing baseline evidence (M5 resolved):**
+`docs/COORDINATION_BASELINE_EVIDENCE.md` records 142 passing guarded PostgreSQL
+tests, zero failures/skips, and disposable cleanup across coordination (25),
+persistence (33), review (72), changes (3), and pipeline (9). It records the
+`b41d749` base plus the then-uncommitted runner/test changes subsequently committed
+at `e6d8599`. The recorded runner SHA-256 matches that checkpoint. This is retained
+baseline execution evidence, not verification of new Phase 2 behavior.
 
-**Verified reporting defect (M5):** `persistence_verification.py:673` checks
-`args[-1] in (*QA_MODULES, *REVIEW_MODULES, CHANGE_CONCURRENCY_MODULE)` and
-**omits `COORDINATION_MODULE` and `PIPELINE_MODULE`**, even though
-`ALLOWED_TEST_MODULES` (`persistence_verification.py:46-52`) and
-`report_test_results()` (`:63-74`) include both. A failed coordination or
-pipeline test can therefore emit only a generic failure summary. Before relying
-on baseline runs or troubleshooting, apply a narrowly scoped runner fix adding
-`COORDINATION_MODULE` (and, if desired for parity, `PIPELINE_MODULE`) at line 673,
-with an offline test confirming fixed sanitized node/outcome lines only (never
-unrestricted stdout, stderr or exception text). That runner change is not
-authorized or implemented here.
+`persistence_verification.py:673` now uses `ALLOWED_TEST_MODULES`, covering both
+coordination and pipeline. `test_persistence_verification.py` includes contained
+command success/failure tests for sanitized reporting. Do not reimplement this fix
+or describe it as missing. Retain these regressions and execute new Phase 2
+acceptance tests after implementation; the baseline is not a substitute.
 
 Before relying on existing infrastructure, retain sanitized run evidence with HEAD,
 command, exit code, counts, no unexpected skips, migration and exact cleanup result.
@@ -1381,7 +1418,7 @@ future tests, not claims of execution:
 | SQL failures | Inject disconnect/class 08, 40P01, 40001, 55P03, 57014, 25P02 and unknown driver error; outer transaction poisoned, no later source runs, supported commit rejected. Allowlisted candidate constraint failure rolls back only savepoint and next candidate succeeds. Failed savepoint rollback is fatal. |
 | New schema | Subject/version uniqueness, same-pair references, JSON direction checks, required new fields, no new legacy-null inserts, event-first pointer update ordering, monotonically increasing counter/policy epochs and immutable history. |
 | Migration recovery | Existing events byte-for-byte equivalent in their original columns; no guessed direction/snapshots; mixed legacy/new reversal history; downgrade allowed only while safely representable and refused when new-format events, epoch/change rows, `assessment_revision > 0`, `review_revision > 0`, or non-legacy `review_state` values exist. |
-| Pre-commit expiry hook (H1) | Delayed caller-owned `session.commit()` and `CoordinatedTransaction.commit()` after `valid_until` passes fail closed with fixed `Failure` category without rolling back caller work; registered checks clear on `_after_transaction_end`/`_finish` so pooled connections never inherit stale checks; valid pre-expiry commits succeed. |
+| Pre-commit expiry hook (H1) | Delayed caller-owned `session.commit()` and `CoordinatedTransaction.commit()` after `valid_until` passes fail closed with fixed `Failure` category without rolling back caller work; registered checks survive joined Session closure and clear only on physical-root completion so pooled connections never inherit stale checks; valid pre-expiry commits succeed. |
 | Canonical attribution (H2) | Registry-sourced fields require active registry + evidence authority; approved submission organizers emit `organizer_match`; manual `CompetitionOrganizer` rows without submission/evidence authority resolve to `unknown`; `CompetitionChangeEvent` matches only when `before_values[col] != after_values[col]` and `after_values[col]` equals current canonical value and no denied selected evidence controls the column. |
 | State separation (H3) | Every updated consumer in the full backend/frontend inventory (including `pending_candidates()` filter + `competition_b_id` tie-break, `router.py`, `duplicate-review.tsx`, and `discovery-review.ts`) reads pointer columns and `event.action`, never `review_state = 'confirmed_same'`; new `classified_same` writes `review_state = 'classified_same'` and `active_consolidation_event_id = NULL` and never blocks overlap as active consolidation; legacy `confirmed_same` rows remain untouched and report `active_consolidation` or `legacy_unverified`. |
 | `assessment_revision` integration (H4) | Direct caller edit to `assessment_revision` raises `CanonicalMutationError` in `_pending_canonical()`, `canonical_write()`, and `canonical_write_pair()`; internal helper increments once per material write/redirect; `reject_evidence()` and other material evidence transitions increment once; `_refresh_existing_source()` increments only on newly inserted distinct structured material evidence and never on exact repeats or `last_observed_at`-only updates (and `last_observed_at`-only updates do not trigger canonical flush protection). |
@@ -1393,7 +1430,7 @@ future tests, not claims of execution:
 | Ungated coherent GETs | Admin GET assessment/impact endpoints execute in an ungated `REPEATABLE READ` read-only transaction without acquiring `pg_advisory_xact_lock(0x46594E44, 1)` (verified concurrently while a writer holds the gate); mutation endpoints independently acquire the gate and recompute. |
 | Discovery pre-gate TOCTOU & fatal DB errors | `persist_candidates()` revalidates `store`/`internal_review` (with explicit UTC `today=eval_time.date()`) after acquiring coordination enrollment; injected fatal SQLSTATEs poison enrollment and propagate without being swallowed as candidate-local errors. |
 | `Low`-band reachability (M4) | Two 24+-token titles differing by one year/edition token (`I >= 23`, `U = I + 2`) pass `0.92` and route to `Low` when otherwise eligible; short year/edition pairs fail `0.92` and remain excluded; policy-declared `region`/`track` captures on distinct occurrence IDs/URLs route to `Low` only when independently eligible. |
-| Runner outcome reporting (M5) | Offline test confirms `persistence_verification.py:673` emits sanitized `module::test_name OUTCOME` lines for `COORDINATION_MODULE` (and `PIPELINE_MODULE` if included) with zero raw stdout/stderr/exception leakage; retained sanitized post-`8797cf7` execution evidence recorded in `docs/` before relying on baseline. |
+| Runner outcome reporting (M5) | Offline test confirms `persistence_verification.py:673` emits sanitized `module::test_name OUTCOME` lines for `COORDINATION_MODULE` (and `PIPELINE_MODULE` if included) with zero raw stdout/stderr/exception leakage; retain the existing sanitized reporting regressions and recorded baseline; add new Phase 2 acceptance evidence. |
 
 ## 11.1 Audit-finding traceability
 
@@ -1408,7 +1445,7 @@ future tests, not claims of execution:
 | Restricted history display | 3, 10, 11 | Registry authorization evaluators and administrator authentication | One shared deep serializer and provable canonical attribution; current raw rendering must change. |
 | Raw DB errors swallowed | 6, 11 | CoordinationError, poison/commit guard, candidate savepoints | Structured SQLSTATE classifier, constraint allowlist and fatal executor propagation. |
 | Incomplete migration proposal | 9, 11 | Existing constraints named in section 9 | Reviewed DDL/backfill/insert guard and disposable migration tests. |
-| Missing coordination execution evidence/diagnostics (M5) | 11 | Guarded suite exists; `persistence_verification.py:673` omits `COORDINATION_MODULE` and `PIPELINE_MODULE` | Scoped runner reporting fix, offline test, actual authorized post-`8797cf7` execution and retained sanitized evidence. |
+| Recorded coordination baseline/diagnostics (M5 resolved) | 11 | Guarded suites and ALLOWED_TEST_MODULES reporting exist; committed baseline records 142 passes | Completed at this checkpoint; see COORDINATION_BASELINE_EVIDENCE.md. New Phase 2 behavior still needs acceptance evidence. |
 | Pre-commit authorization-expiry hook (H1) | 4, 6, 11, 12 | `CoordinatedTransaction.commit()` and `_before_commit()` verify root + advisory lock only | Minimal opt-in root-bound pre-commit check hook in `competition_coordination.py` + PostgreSQL expiry tests. |
 | Canonical attribution for organizers and change events (H2) | 3, 11 | `snapshot()` omits `organizers`; `CompetitionChangeEvent` lacks changed-columns list | Four-rule attribution matrix; manual `CompetitionOrganizer` resolves to `unknown`; optional future provenance columns out of v1 scope. |
 | Classification vs. consolidation state separation (H3) | 5, 9, 11 | Legacy `confirmed_same` overloaded across backend (`models.py`, `duplicates.py`, `schemas.py`, `router.py`) and frontend (`duplicate-review.tsx`, `discovery-review.ts`) | Pointer columns authoritative; expand `ck_duplicate_candidates_review_state`; update full backend/frontend inventory including `pending_candidates()` filter + `competition_b_id` tie-break. |
@@ -1425,10 +1462,9 @@ future tests, not claims of execution:
 
 **Recommended implementation dependency order:**
 
-1. Pre-Phase-2 baseline gates: fix `persistence_verification.py:673` reporting for
-   `COORDINATION_MODULE` (and optionally `PIPELINE_MODULE`), run/retain sanitized
-   post-`8797cf7` baseline evidence, review occurrence-scope manifests, and run a
-   read-only legacy-data preflight count against target environments.
+1. Preserve the completed reporting fix and recorded 142-pass baseline. Review
+   occurrence-scope manifests and perform a separately authorized read-only legacy
+   data preflight before migration. New Phase 2 tests remain mandatory.
 2. Pure deterministic matching/assessment core: text normalization (with explicit
    `unicodedata.unidata_version == "14.0.0"` runtime assertion), integer Jaccard,
    year/ordinal/date/URL rules, policy template validator, canonical JSON, and
@@ -1466,8 +1502,7 @@ Files expected to change later include `app/models.py`, a new reviewed migration
 `app/competition_coordination.py` (minimal opt-in pre-commit hook only),
 `app/competition_mutations.py`, `app/review/duplicates.py`,
 `app/review/schemas.py`, `app/review/router.py`, a new matching/assessment module,
-`app/discovery/persistence.py`, `app/persistence_verification.py` (line 673
-reporting), duplicate-review frontend/client and focused tests.
+`app/discovery/persistence.py`, `app/database.py` (dedicated read dependency), duplicate-review frontend/client and focused tests.
 Material-version integration also necessarily touches relevant evidence, organizer,
 and submission/approved-change writers; registry policy activation needs a
 reviewed entry point. These are future work, not permission to change those files
@@ -1488,14 +1523,13 @@ document changes none of those files.
 - Whether future phases should add organizer provenance columns or include
   `organizers` in `competition_changes/service.py` `snapshot()` (H2; currently out
   of v1 scope).
-- Whether to add `PIPELINE_MODULE` alongside `COORDINATION_MODULE` in
-  `persistence_verification.py:673` (M5).
+- M5 is resolved: both modules are included; no reporting-scope decision remains.
 - Exact new HTTP route names and response field shapes for separated classify,
   consolidate, and reverse endpoints.
 
 Remaining risks/approval points:
 
-- PostgreSQL execution evidence at the coordination checkpoint is still required.
+- Coordination baseline execution evidence is recorded; new Phase 2 verification is still required.
 - The proposed migration, pointer/constraint design and legacy-data preflight need
   independent review before execution; no live legacy data was inspected here.
 - Registry occurrence scope, URL specificity and manual canonical provenance may

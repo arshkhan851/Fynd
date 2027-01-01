@@ -104,7 +104,7 @@ def test_persistence_does_not_swallow_coordination_failure(monkeypatch):
 
     source = SimpleNamespace(id="fixture", publisher_name="Fixture", source_kind="aggregator",
                              access={"allowed_hosts": ["example.test"]}, use={"fields": ["title"]})
-    monkeypatch.setattr(persistence, "authorize_source_operation", lambda *a: source)
+    monkeypatch.setattr(persistence, "authorize_source_operation", lambda *a, **kw: source)
     monkeypatch.setattr(persistence, "require_coordination", lambda *a: None)
     calls = []
     failure = CoordinationError(Failure.TIMEOUT)
@@ -292,7 +292,7 @@ def test_persistence_preserves_candidate_local_savepoint_isolation(monkeypatch):
         access={"allowed_hosts": ["example.test"]},
         use={"fields": ["title"]},
     )
-    monkeypatch.setattr(persistence, "authorize_source_operation", lambda *a: source)
+    monkeypatch.setattr(persistence, "authorize_source_operation", lambda *a, **kw: source)
     monkeypatch.setattr(persistence, "require_coordination", lambda *a: None)
     monkeypatch.setattr(persistence, "_acquire_source_url_lock", lambda *a: None)
     nested_events = []
@@ -405,7 +405,13 @@ def test_all_participating_writers_reject_unregistered_active_transaction(
             expected_b=0,
         ),
         lambda s: duplicates.reverse(
-            s, event_id=uuid4(), admin=user, reason="reverse", expected_a=1, expected_b=1
+            s,
+            event_id=uuid4(),
+            admin=user,
+            reason="reverse",
+            expected_a=1,
+            expected_b=1,
+            impact_token="dup-reversal-impact-v1:test",
         ),
         lambda s: discovery_lifecycle.apply(s, 1, user, discovery_payload),
         lambda s: writes.canonical_write(s, 1, expected_revision=0).__enter__(),
@@ -456,9 +462,9 @@ def test_read_only_admin_routes_do_not_invoke_coordinated_db():
 
     from fastapi.testclient import TestClient
 
-    from app.auth.dependencies import get_current_user
+    from app.auth.dependencies import get_current_user, require_duplicate_review_admin
     from app.auth.models import User
-    from app.database import get_coordinated_db, get_db
+    from app.database import get_coordinated_db, get_db, get_duplicate_review_db
     from app.main import app
 
     admin = User(id=uuid4(), email="r@e.test", is_active=True, is_admin=True)
@@ -471,7 +477,9 @@ def test_read_only_admin_routes_do_not_invoke_coordinated_db():
 
     previous = app.dependency_overrides.copy()
     app.dependency_overrides[get_db] = lambda: session
+    app.dependency_overrides[get_duplicate_review_db] = lambda: session
     app.dependency_overrides[get_current_user] = lambda: admin
+    app.dependency_overrides[require_duplicate_review_admin] = lambda: admin
     app.dependency_overrides[get_coordinated_db] = forbid_coordinated
     try:
         with TestClient(app) as client:

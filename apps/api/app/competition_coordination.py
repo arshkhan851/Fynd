@@ -14,7 +14,9 @@ writer is automatically opted in by this module.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import StrEnum
 from weakref import WeakKeyDictionary, ref
 
@@ -42,6 +44,8 @@ class Failure(StrEnum):
     OWNERSHIP_LOST = "coordination_ownership_lost"
     ROLLBACK_REQUIRED = "coordination_rollback_required"
     INTERRUPTED = "coordination_interrupted"
+    PRECONDITION_FAILED = "coordination_precondition_failed"
+    AUTHORIZATION_EXPIRED = "coordination_authorization_expired"
 
 
 class CoordinationError(RuntimeError):
@@ -92,6 +96,47 @@ class CoordinatedTransaction:
         self._backend: int | None = None
         self._acquired = False
         self._ended = False
+        self._precommit_checks: list[Callable[[], None]] = []
+
+    def add_precommit_check(self, check: Callable[[], None]) -> None:
+        """Register trusted internal checks on this physical root, not a Session.
+
+        Checks must return None or raise. Registration survives savepoint rollback
+        and joined Session closure; only completion of this root clears them.
+        """
+        self.verify()
+        if not callable(check):
+            self._fail(Failure.PRECONDITION_FAILED)
+        self._precommit_checks.append(check)
+
+    def require_authorization_until(self, valid_until: datetime) -> None:
+        """Pin a time bound; renewal cannot extend an earlier registered bound."""
+        if not isinstance(valid_until, datetime) or valid_until.utcoffset() is None:
+            self._fail(Failure.PRECONDITION_FAILED)
+        boundary = valid_until.astimezone(UTC)
+
+        def check() -> None:
+            if datetime.now(UTC) >= boundary:
+                self._fail(Failure.AUTHORIZATION_EXPIRED)
+
+        self.add_precommit_check(check)
+
+    def _check_precommit(self) -> None:
+        self.verify()
+        try:
+            for check in tuple(self._precommit_checks):
+                if check() is not None:
+                    self._fail(Failure.PRECONDITION_FAILED)
+            self.verify()
+        except CoordinationError as exc:
+            self.poison(exc.category)
+            raise
+        except Exception as exc:
+            self.poison(Failure.PRECONDITION_FAILED)
+            raise CoordinationError(Failure.PRECONDITION_FAILED, self) from exc
+        except BaseException:
+            self.poison(Failure.INTERRUPTED)
+            raise
 
     def poison(self, category: Failure = Failure.ROLLBACK_REQUIRED) -> None:
         if not isinstance(category, Failure):
@@ -166,6 +211,7 @@ class CoordinatedTransaction:
 
     def _finish(self) -> None:
         self._ended = True
+        self._precommit_checks.clear()
         registered = _connections.get(self.connection)
         if registered is not None and registered() is self:
             del _connections[self.connection]
@@ -177,6 +223,7 @@ class CoordinatedTransaction:
         self.verify()
         if self.connection.in_nested_transaction():
             self._fail(Failure.INVALID_TRANSACTION)
+        self._check_precommit()
         try:
             self.root.commit()
         except SQLAlchemyError as exc:
@@ -219,7 +266,9 @@ class _Binding:
 def _before_commit(session: Session) -> None:
     binding = session.info.get(_BINDING)
     if binding is not None:
-        require_coordination(session)
+        handle = require_coordination(session)
+        if not handle.external and session.get_nested_transaction() is None:
+            handle._check_precommit()
 
 
 def _after_transaction_end(session: Session, transaction: SessionTransaction) -> None:

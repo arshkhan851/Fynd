@@ -2,9 +2,11 @@ import logging
 from collections.abc import Iterable
 from contextlib import nullcontext
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from hashlib import sha256
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.competition_coordination import (
@@ -12,6 +14,7 @@ from app.competition_coordination import (
     enroll_session,
     require_coordination,
 )
+from app.competition_mutations import MATERIAL_EVIDENCE_FIELDS, bump_assessment_revision
 from app.discovery.candidates import (
     DateObservationField,
     DateOnlyObservation,
@@ -23,6 +26,7 @@ from app.discovery.candidates import (
 )
 from app.discovery.registry import RegistryError, authorize_source_operation
 from app.discovery.urls import UnsafeSourceUrl, normalize_source_url
+from app.duplicate_detection.errors import fatal_failure_category, is_recoverable_candidate_error
 from app.models import Competition, CompetitionSource, FieldEvidence, SourcePublisher
 
 logger = logging.getLogger(__name__)
@@ -126,6 +130,7 @@ def _refresh_existing_source(
     evidence_specs: list[tuple[str, dict, str | None]],
 ) -> None:
     """Append new observations without changing canonical or reviewed data."""
+    new_material_fields: list[str] = []
     for field_name, observed_value, evidence_excerpt in evidence_specs:
         exists = session.scalar(
             select(FieldEvidence.id)
@@ -149,9 +154,29 @@ def _refresh_existing_source(
                     review_state="candidate",
                 )
             )
+            if field_name in MATERIAL_EVIDENCE_FIELDS:
+                new_material_fields.append(field_name)
     # This records discovery observation only. It is not a reachability check.
     source.last_observed_at = func.now()
     session.flush()
+    if new_material_fields:
+        competition = session.scalar(
+            select(Competition)
+            .where(Competition.id == source.competition_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if competition is not None:
+            bump_assessment_revision(
+                session,
+                competition,
+                reason_code="material_evidence_added",
+                after_value={"fields": sorted(set(new_material_fields))},
+                provenance={
+                    "source_id": source.id,
+                    "registry_source_id": source.registry_source_id,
+                },
+            )
 
 
 def persist_candidates(
@@ -166,10 +191,15 @@ def persist_candidates(
     if registry_source_id != registry_source_id.strip():
         raise RegistryError("trusted registry source identity is invalid")
 
+    eval_date = datetime.now(UTC).date()
     # Persistence is an independent authorization boundary: a successful fetch check
     # does not grant either storage or internal-review permission.
-    store_source = authorize_source_operation(registry_source_id, "store")
-    review_source = authorize_source_operation(registry_source_id, "internal_review")
+    store_source = authorize_source_operation(
+        registry_source_id, "store", today=eval_date, trigger=None
+    )
+    review_source = authorize_source_operation(
+        registry_source_id, "internal_review", today=eval_date, trigger=None
+    )
     if store_source.id != registry_source_id or review_source.id != registry_source_id:
         raise RegistryError("source authorization resolved an unexpected registry identity")
     if store_source != review_source:
@@ -227,11 +257,22 @@ def persist_candidates(
     skipped_fields: set[str] = set()
     owns_transaction = not session.in_transaction()
     if owns_transaction:
-        enroll_session(session)
+        coord_handle = enroll_session(session)
     else:
-        require_coordination(session)
+        coord_handle = require_coordination(session)
     transaction = session.get_transaction() if owns_transaction else nullcontext()
     with transaction:
+        # Revalidate store/internal_review under the gate using explicit UTC date to
+        # eliminate the pre-gate TOCTOU authorization window.
+        post_eval_date = datetime.now(UTC).date()
+        post_store = authorize_source_operation(
+            registry_source_id, "store", today=post_eval_date, trigger=None
+        )
+        post_review = authorize_source_operation(
+            registry_source_id, "internal_review", today=post_eval_date, trigger=None
+        )
+        if post_store != store_source or post_review != review_source:
+            raise RegistryError("source registry changed after coordination acquisition")
         for candidate_index, (candidate, evidence_specs, candidate_skipped_fields) in enumerate(
             prepared_candidates, start=1
         ):
@@ -308,7 +349,18 @@ def persist_candidates(
                     skipped_fields.update(candidate_skipped_fields)
             except CoordinationError:
                 raise
-            except Exception as exc:
+            except SQLAlchemyError as exc:
+                if not is_recoverable_candidate_error(exc):
+                    category = fatal_failure_category(exc)
+                    coord_handle.poison(category)
+                    raise CoordinationError(category, coord_handle) from exc
+                failed += 1
+                logger.warning(
+                    "Discovery candidate %d failed persistence (%s)",
+                    candidate_index,
+                    type(exc).__name__,
+                )
+            except (UnsafeSourceUrl, RegistryError, ValueError, TypeError) as exc:
                 failed += 1
                 logger.warning(
                     "Discovery candidate %d failed persistence (%s)",

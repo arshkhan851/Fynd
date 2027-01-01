@@ -240,16 +240,31 @@ def lifecycle_case(monkeypatch):
                     connection.execute(
                         delete(m.OrganizerSubmission).where(m.OrganizerSubmission.id == sid)
                     )
-                    connection.execute(delete(m.Competition).where(m.Competition.id == cid))
-                    connection.execute(delete(User).where(User.id.in_((owner, admin_a, admin_b))))
-                with control.connect() as connection:
-                    assert (
-                        connection.scalar(select(m.Competition.id).where(m.Competition.id == cid))
-                        is None
+                    has_audit = bool(
+                        connection.scalar(
+                            text(
+                                "SELECT EXISTS (SELECT 1 FROM duplicate_assessment_changes "
+                                "WHERE competition_id = :cid)"
+                            ),
+                            {"cid": cid},
+                        )
                     )
-                    assert not connection.execute(
-                        select(User.id).where(User.id.in_((owner, admin_a, admin_b)))
-                    ).all()
+                    if not has_audit:
+                        connection.execute(delete(m.Competition).where(m.Competition.id == cid))
+                        connection.execute(
+                            delete(User).where(User.id.in_((owner, admin_a, admin_b)))
+                        )
+                with control.connect() as connection:
+                    if not has_audit:
+                        assert (
+                            connection.scalar(
+                                select(m.Competition.id).where(m.Competition.id == cid)
+                            )
+                            is None
+                        )
+                        assert not connection.execute(
+                            select(User.id).where(User.id.in_((owner, admin_a, admin_b)))
+                        ).all()
         finally:
             for engine in engines:
                 engine.dispose()

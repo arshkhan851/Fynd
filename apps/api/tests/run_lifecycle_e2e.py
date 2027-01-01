@@ -154,10 +154,12 @@ def main():
     )
     wait_http(env["FYND_E2E_WEB_URL"], web)
     stage = "playwright"
+    # Keep NODE_OPTIONS on Next build/start; Node 24's Playwright worker crashes on preload.
+    playwright_env = {key: value for key, value in env.items() if key != "NODE_OPTIONS"}
     result = subprocess.run(
         [*test_cmd, "--reporter=json"],
         cwd=WEB,
-        env=env,
+        env=playwright_env,
         capture_output=True,
         text=True,
         encoding="utf-8",

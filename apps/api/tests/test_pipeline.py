@@ -355,7 +355,11 @@ def test_migration_graph_and_offline_upgrade_downgrade():
     config = Config()
     config.set_main_option("script_location", str(api / "migrations"))
     scripts = ScriptDirectory.from_config(config)
-    assert scripts.get_heads() == ["b730e45f8c31"]
+    heads = scripts.get_heads()
+    assert len(heads) == 1
+    assert "b730e45f8c31" in {
+        rev.revision for rev in scripts.iterate_revisions(heads[0], "base")
+    }
     assert scripts.get_revision("b730e45f8c31").down_revision == "a619d34e7b20"
     spec = importlib.util.spec_from_file_location(
         "pipeline_migration", api / "migrations/versions/b730e45f8c31_student_pipeline.py"

@@ -13,7 +13,9 @@ from sqlalchemy.orm import Session
 from app.auth.models import User
 from app.competition_coordination import enroll_session, require_coordination
 from app.competition_mutations import (
+    MATERIAL_EVIDENCE_FIELDS,
     CanonicalMutationError,
+    bump_assessment_revision,
     canonical_write,
     guard_canonical_entry,
     locked_competition,
@@ -777,4 +779,21 @@ def reject_evidence(
             new_state="rejected",
         ))
         session.flush()
+        if evidence.field_name in MATERIAL_EVIDENCE_FIELDS:
+            competition = session.scalar(
+                select(Competition)
+                .where(Competition.id == evidence.competition_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if competition is not None:
+                bump_assessment_revision(
+                    session,
+                    competition,
+                    reason_code="material_evidence_rejected",
+                    before_value={"field": evidence.field_name, "review_state": "candidate"},
+                    after_value={"field": evidence.field_name, "review_state": "rejected"},
+                    provenance={"evidence_id": evidence.id, "source_id": evidence.source_id},
+                    actor_user_id=persisted_reviewer.id,
+                )
     return evidence
